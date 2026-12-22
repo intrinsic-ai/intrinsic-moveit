@@ -12,8 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# proto-file: https://github.com/intrinsic-ai/sdk/blob/main/intrinsic/skills/proto/skill_manifest.proto
-# proto-message: intrinsic_proto.skill.SkillManifest
+# proto-file: intrinsic/skills/proto/skill_manifest.proto
+# proto-message: intrinsic_proto.skills.SkillManifest
 
 id {
   package: "ai.intrinsic"
@@ -24,22 +24,66 @@ vendor {
   display_name: "Intrinsic"
 }
 documentation {
-  description: "Skill that interfaces with the MoveIt Planning Service to compute collision-free geometric motion trajectories."
+  description:
+    "Computes a collision-free geometric joint path via moveit_planning_service"
+    " and returns an intrinsic_proto.motion_planning.v1.Path."
 }
 options {
   supports_cancellation: true
+  cancellation_ready_timeout {
+    seconds: 5
+  }
   cc_config {
-    create_skill: "::com::generic::skills::motion::MotionPlanningSkill::CreateSkill"
+    create_skill:
+      "::ai::intrinsic::skills::moveit::MoveItPlanMotionSkill::CreateSkill"
   }
 }
-dependencies {
-}
+dependencies {}
 parameter {
-  message_full_name: "com.generic.skills.motion.MotionPlanningParams"
-  default_value: {
-    type_url: "type.googleapis.com/com.generic.skills.motion.MotionPlanningParams"
+  message_full_name: "ai.intrinsic.skills.moveit.MoveItPlanMotionParams"
+  default_value {
+    type_url:
+      "type.googleapis.com/ai.intrinsic.skills.moveit.MoveItPlanMotionParams"
   }
 }
 return_type {
-  message_full_name: "com.generic.skills.motion.MotionPlanningResult"
+  message_full_name: "ai.intrinsic.skills.moveit.MoveItPlanMotionResult"
 }
+status_info: [
+  {
+    code: 10201
+    title: "Collision Error"
+    recovery_instructions:
+      "Check obstacles, attached parts, and collision_settings exclusions."
+  },
+  {
+    code: 10301
+    title: "Inverse Kinematics (IK) Error"
+    recovery_instructions:
+      "Verify target_pose is reachable within the robot workspace."
+  },
+  {
+    code: 10401
+    title: "Linear Cartesian Path Planning Error"
+    recovery_instructions:
+      "Inspect singularities or obstacles along the linear path."
+  },
+  {
+    code: 10501
+    title: "Joint Limit Error"
+    recovery_instructions:
+      "Check start and target joint angles against URDF joint limits."
+  },
+  {
+    code: 10601
+    title: "Generic Motion Planning Error"
+    recovery_instructions:
+      "Inspect moveit_planning_service logs and increase timeout_ms if needed."
+  },
+  {
+    code: 10701
+    title: "MoveIt Planning Service Unavailable"
+    recovery_instructions:
+      "Verify moveit_planning_service is running and connected to Zenoh."
+  }
+]

@@ -40,8 +40,10 @@ find_package(std_srvs REQUIRED)
 find_package(moveit_msgs REQUIRED)
 find_package(moveit_planning_interfaces REQUIRED)
 find_package(moveit_core REQUIRED)
+find_package(moveit_ros_planning REQUIRED)
 find_package(moveit_ros_planning_interface REQUIRED)
 find_package(moveit_task_constructor_core REQUIRED)
+find_package(pluginlib REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(tf2_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
@@ -64,6 +66,8 @@ intrinsic_sdk_generate_service_manifest(
 # Executables
 add_executable(moveit_planning_node
   src/moveit_planning_node.cpp
+  src/motion_planning_pipeline.cpp
+  src/object_world_scene.cpp
   src/grasp_planning_pipeline.cpp
   src/publish_static_transforms.cpp
   src/moveit_scene_synchronizer.cpp
@@ -97,9 +101,11 @@ target_link_libraries(moveit_planning_node
   ${tf2_msgs_TARGETS}
   ${moveit_msgs_TARGETS}
   ${moveit_core_TARGETS}
+  ${moveit_ros_planning_TARGETS}
   ${moveit_ros_planning_interface_TARGETS}
   ${moveit_task_constructor_core_TARGETS}
   ${moveit_planning_interfaces_TARGETS}
+  pluginlib::pluginlib
   tf2_ros::tf2_ros
   PkgConfig::LTTNG_UST
 )
@@ -249,6 +255,43 @@ if(BUILD_TESTING)
     ${moveit_planning_interfaces_TARGETS}
   )
 
+  ament_add_gtest(motion_planning_pipeline_test
+    test/motion_planning_pipeline_test.cpp
+    src/motion_planning_pipeline.cpp
+    src/object_world_scene.cpp
+    src/moveit_scene_synchronizer.cpp
+  )
+  target_include_directories(motion_planning_pipeline_test PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  )
+  target_link_libraries(motion_planning_pipeline_test
+    ament_index_cpp::ament_index_cpp
+    rclcpp::rclcpp
+    absl::log
+    absl::strings
+    Eigen3::Eigen
+    geometric_shapes::geometric_shapes
+    flowstate_ros_bridge::flowstate_ros_builtin_bridges
+    flowstate_ros_bridge::flowstate_ros_bridge_component
+    flowstate_ros_bridge::world
+    intrinsic_sdk_cmake::intrinsic_sdk_cmake
+    pluginlib::pluginlib
+    srdfdom::srdfdom
+    urdfdom::urdf_parser
+    ${SERVICE_NAME}_protos
+    ${std_srvs_TARGETS}
+    ${geometry_msgs_TARGETS}
+    ${sensor_msgs_TARGETS}
+    ${shape_msgs_TARGETS}
+    ${tf2_msgs_TARGETS}
+    ${moveit_msgs_TARGETS}
+    ${moveit_core_TARGETS}
+    ${moveit_ros_planning_TARGETS}
+    ${moveit_planning_interfaces_TARGETS}
+    tf2_ros::tf2_ros
+    PkgConfig::LTTNG_UST
+  )
+
   find_package(ament_cmake_pytest REQUIRED)
   ament_add_pytest_test(test_service_launch test/test_service_launch.py)
 
@@ -267,9 +310,17 @@ if(BUILD_TESTING)
       ROS_DOMAIN_ID=18
     TIMEOUT 120
   )
+  add_launch_test(
+    test/test_motion_planning_integration.test.py
+    ENV
+      RMW_IMPLEMENTATION=rmw_zenoh_cpp
+      ROS_DOMAIN_ID=19
+    TIMEOUT 120
+  )
   set_tests_properties(
     test_test_grasp_planning_integration.test.py
     test_test_grasp_planning_integration_lab_bb_01.test.py
+    test_test_motion_planning_integration.test.py
     PROPERTIES RESOURCE_LOCK moveit_launch_integration
   )
 endif(BUILD_TESTING)

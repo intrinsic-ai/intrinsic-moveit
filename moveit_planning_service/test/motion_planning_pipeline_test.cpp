@@ -1,0 +1,1157 @@
+// Copyright 2026 Intrinsic Innovation LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include "moveit_planning_service/motion_planning_pipeline.hpp"
+
+#include <geometric_shapes/shapes.h>
+#include <grpcpp/grpcpp.h>
+#include <gtest/gtest.h>
+#include <srdfdom/model.h>
+#include <urdf_parser/urdf_parser.h>
+
+#include <Eigen/Geometry>
+#include <algorithm>
+#include <ament_index_cpp/get_package_share_directory.hpp>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <memory>
+#include <moveit/collision_detection/allvalid/collision_detector_allocator_allvalid.hpp>
+#include <moveit/kinematics_base/kinematics_base.hpp>
+#include <moveit/planning_interface/planning_interface.hpp>
+#include <moveit/planning_scene/planning_scene.hpp>
+#include <moveit/robot_state/robot_state.hpp>
+#include <moveit/robot_trajectory/robot_trajectory.hpp>
+#include <moveit/utils/eigen_test_utils.hpp>
+#include <moveit/utils/robot_model_test_utils.hpp>
+#include <moveit_msgs/msg/collision_object.hpp>
+#include <moveit_msgs/msg/move_it_error_codes.hpp>
+#include <moveit_msgs/srv/get_planning_scene.hpp>
+#include <mutex>
+#include <rclcpp/rclcpp.hpp>
+#include <shape_msgs/msg/solid_primitive.hpp>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "intrinsic/math/proto_conversion.h"
+#include "intrinsic/world/objects/object_world_ids.h"
+#include "intrinsic/world/proto/object_world_service.grpc.pb.h"
+
+namespace moveit_planning_service {
+namespace {
+
+using MoveItErrorCodes = moveit_msgs::msg::MoveItErrorCodes;
+
+// Real OMTS model loader using xacro (loadTestingRobotModel cannot parse
+// xacro).
+moveit::core::RobotModelPtr LoadOmtsRobotModel() {
+  const std::filesystem::path share_dir(
+      ament_index_cpp::get_package_share_directory("omts_moveit_config"));
+  const auto xacro_path = share_dir / "config" / "omts.urdf.xacro";
+  const auto srdf_path = share_dir / "config" / "omts.srdf";
+
+  std::array<char, 4096> buf{};
+  std::string urdf_xml;
+  FILE* pipe = popen(("xacro '" + xacro_path.string() + "'").c_str(), "r");
+  if (!pipe) {
+    return nullptr;
+  }
+  while (fgets(buf.data(), static_cast<int>(buf.size()), pipe) != nullptr) {
+    urdf_xml.append(buf.data());
+  }
+  if (pclose(pipe) != 0 || urdf_xml.empty()) {
+    return nullptr;
+  }
+  const auto urdf_model = urdf::parseURDF(urdf_xml);
+  if (!urdf_model) {
+    return nullptr;
+  }
+  std::ifstream ifs(srdf_path);
+  std::ostringstream oss;
+  oss << ifs.rdbuf();
+  auto srdf_model = std::make_shared<srdf::Model>();
+  if (!srdf_model->initString(*urdf_model, oss.str())) {
+    return nullptr;
+  }
+  return std::make_shared<moveit::core::RobotModel>(urdf_model, srdf_model);
+}
+
+// Fast in-memory 2-DOF arm for synthetic unit tests (no xacro invocation).
+// Collision box lives only on link2 at radius 0.5 m to avoid adjacent-link
+// self-collisions in synthetic tests.
+moveit::core::RobotModelPtr BuildSyntheticArmModel() {
+  moveit::core::RobotModelBuilder builder("synthetic_arm", "base_link");
+  geometry_msgs::msg::Pose identity;
+  identity.orientation.w = 1.0;
+  geometry_msgs::msg::Pose link2_origin = identity;
+  link2_origin.position.x = 0.5;
+  builder.addChain("base_link->link1->link2", "revolute",
+                   {identity, link2_origin}, urdf::Vector3(0.0, 0.0, 1.0));
+  builder.addCollisionBox("link2", {0.08, 0.08, 0.08}, identity);
+  builder.addGroupChain("base_link", "link2", "arm");
+  EXPECT_TRUE(builder.isValid());
+  return builder.build();
+}
+
+class BlockingFakePlanningContext : public planning_interface::PlanningContext {
+ public:
+  explicit BlockingFakePlanningContext(const std::string& name)
+      : planning_interface::PlanningContext(name, "arm") {}
+
+  void solve(planning_interface::MotionPlanResponse& res) override {
+    std::unique_lock<std::mutex> lock(mu_);
+    started_ = true;
+    cv_.notify_all();
+    cv_.wait(lock, [this]() { return terminated_ || released_; });
+    res.error_code.val =
+        terminated_ ? MoveItErrorCodes::PREEMPTED : MoveItErrorCodes::SUCCESS;
+  }
+
+  void solve(planning_interface::MotionPlanDetailedResponse& /*res*/) override {
+  }
+
+  bool terminate() override {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      terminated_ = true;
+      terminated_count_.fetch_add(1);
+    }
+    cv_.notify_all();
+    return true;
+  }
+
+  void clear() override {}
+
+  void WaitUntilStarted() {
+    std::unique_lock<std::mutex> lock(mu_);
+    cv_.wait(lock, [this]() { return started_; });
+  }
+
+  void Release() {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      released_ = true;
+    }
+    cv_.notify_all();
+  }
+
+  int terminated_count() const { return terminated_count_.load(); }
+
+ private:
+  std::mutex mu_;
+  std::condition_variable cv_;
+  bool started_ = false;
+  bool terminated_ = false;
+  bool released_ = false;
+  std::atomic<int> terminated_count_{0};
+};
+
+TEST(MotionPlanningPipelineTest, ComputeBaseLinkTRootAppliesYawAndInverts) {
+  Eigen::Isometry3d root_t_ur = Eigen::Isometry3d::Identity();
+  root_t_ur.translation() = Eigen::Vector3d(0.0, -0.09, 1.02);
+
+  const Eigen::Isometry3d base_t_root =
+      MotionPlanningPipeline::ComputeBaseLinkTRoot(
+          root_t_ur, /*publish_robot_base_tf=*/true);
+
+  Eigen::Isometry3d expected = Eigen::Isometry3d::Identity();
+  expected.linear() =
+      Eigen::AngleAxisd(M_PI, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+  expected.translation() = Eigen::Vector3d(0.0, -0.09, -1.02);
+  EXPECT_EIGEN_NEAR(base_t_root, expected, 1e-9);
+
+  // Point at ur_module origin maps to base_link origin.
+  const Eigen::Vector3d p_base =
+      base_t_root * Eigen::Vector3d(0.0, -0.09, 1.02);
+  EXPECT_NEAR(p_base.norm(), 0.0, 1e-9);
+
+  // +X in root maps to -X in base_link after 180 deg yaw.
+  const Eigen::Vector3d x_base =
+      base_t_root * Eigen::Vector3d(1.0, -0.09, 1.02);
+  EXPECT_EIGEN_NEAR(x_base, Eigen::Vector3d(-1.0, 0.0, 0.0), 1e-9);
+}
+
+TEST(MotionPlanningPipelineTest,
+     ComputeBaseLinkTRootWithoutRobotBaseTfOnlyInverts) {
+  Eigen::Isometry3d root_t_ur = Eigen::Isometry3d::Identity();
+  root_t_ur.translation() = Eigen::Vector3d(0.25, -0.5, 1.0);
+
+  const Eigen::Isometry3d base_t_root =
+      MotionPlanningPipeline::ComputeBaseLinkTRoot(
+          root_t_ur, /*publish_robot_base_tf=*/false);
+
+  EXPECT_EIGEN_NEAR(base_t_root, root_t_ur.inverse(), 1e-9);
+  const Eigen::Vector3d x_base = base_t_root * Eigen::Vector3d(1.25, -0.5, 1.0);
+  EXPECT_EIGEN_NEAR(x_base, Eigen::Vector3d(1.0, 0.0, 0.0), 1e-9);
+}
+
+TEST(MotionPlanningPipelineTest, PoseMsgToIsometryDefaultsZeroQuatToIdentity) {
+  geometry_msgs::msg::Pose msg;
+  msg.position.x = 0.25;
+  msg.position.y = -0.10;
+  msg.position.z = 0.50;
+  // Orientation left all zeros.
+  const Eigen::Isometry3d iso = MotionPlanningPipeline::PoseMsgToIsometry(msg);
+  Eigen::Isometry3d expected = Eigen::Isometry3d::Identity();
+  expected.translation() = Eigen::Vector3d(0.25, -0.10, 0.50);
+  EXPECT_EIGEN_NEAR(iso, expected, 1e-9);
+}
+
+TEST(MotionPlanningPipelineTest,
+     ExpandCollisionEntryNamesHandlesGroupsAliasesAndPrefixes) {
+  const auto robot_model = LoadOmtsRobotModel();
+  ASSERT_NE(robot_model, nullptr);
+
+  planning_scene::PlanningScene scene(robot_model);
+  scene.getWorldNonConst()->addToObject(
+      "raw_stock_2x3x5/whole", Eigen::Isometry3d::Identity(),
+      {std::make_shared<const shapes::Box>(0.05, 0.12, 0.07)},
+      {Eigen::Isometry3d::Identity()});
+
+  const CollisionAliasNames aliases{"ur_module", "ur_manipulator", "hand"};
+  const auto gripper_links = MotionPlanningPipeline::ExpandCollisionEntryNames(
+      "gripper", robot_model, scene, aliases);
+  EXPECT_NE(std::find(gripper_links.begin(), gripper_links.end(),
+                      "hande_hande_base_link"),
+            gripper_links.end());
+
+  const auto arm_links = MotionPlanningPipeline::ExpandCollisionEntryNames(
+      "ur_module", robot_model, scene, aliases);
+  EXPECT_NE(std::find(arm_links.begin(), arm_links.end(), "forearm_link"),
+            arm_links.end());
+
+  const auto stock_ids = MotionPlanningPipeline::ExpandCollisionEntryNames(
+      "raw_stock_2x3x5", robot_model, scene, aliases);
+  ASSERT_EQ(stock_ids.size(), 1u);
+  EXPECT_EQ(stock_ids[0], "raw_stock_2x3x5/whole");
+
+  const auto mapped_ids = MotionPlanningPipeline::ExpandCollisionEntryNames(
+      "obj-id-123", robot_model, scene, aliases,
+      {{"obj-id-123", "raw_stock_2x3x5"}});
+  ASSERT_EQ(mapped_ids.size(), 1u);
+  EXPECT_EQ(mapped_ids[0], "raw_stock_2x3x5/whole");
+}
+
+TEST(MotionPlanningPipelineTest,
+     ExtractCanonicalGeometricWaypointsRemapsAndDeduplicates) {
+  const auto robot_model = LoadOmtsRobotModel();
+  ASSERT_NE(robot_model, nullptr);
+  const auto* arm_jmg = robot_model->getJointModelGroup("ur_manipulator");
+  ASSERT_NE(arm_jmg, nullptr);
+
+  const std::vector<std::string> canonical = {
+      "shoulder_pan_joint", "shoulder_lift_joint", "elbow_joint",
+      "wrist_1_joint",      "wrist_2_joint",       "wrist_3_joint",
+  };
+  robot_trajectory::RobotTrajectory traj(robot_model, arm_jmg);
+
+  moveit::core::RobotState s0(robot_model);
+  s0.setToDefaultValues();
+  s0.setJointGroupPositions(
+      arm_jmg, std::vector<double>{0.1, -1.5, 1.2, -1.3, 1.5, 0.2});
+  traj.addSuffixWayPoint(s0, 0.0);
+
+  // Near-duplicate intermediate waypoint within 1e-6 rad must be dropped.
+  moveit::core::RobotState s1(s0);
+  s1.setJointGroupPositions(
+      arm_jmg, std::vector<double>{0.1 + 1e-7, -1.5, 1.2, -1.3, 1.5, 0.2});
+  traj.addSuffixWayPoint(s1, 0.1);
+
+  moveit::core::RobotState s2(s0);
+  s2.setJointGroupPositions(
+      arm_jmg, std::vector<double>{0.4, -1.2, 1.0, -1.1, 1.5, 0.5});
+  traj.addSuffixWayPoint(s2, 0.2);
+
+  std::vector<moveit_planning_interfaces::msg::JointWaypoint> waypoints;
+  ASSERT_TRUE(MotionPlanningPipeline::ExtractCanonicalGeometricWaypoints(
+                  traj, canonical, waypoints)
+                  .ok());
+  ASSERT_EQ(waypoints.size(), 2u);
+  EXPECT_NEAR(waypoints[0].positions[0], 0.1, 1e-9);
+  EXPECT_NEAR(waypoints[1].positions[0], 0.4, 1e-9);
+  EXPECT_NEAR(waypoints[1].positions[5], 0.5, 1e-9);
+}
+
+TEST(MotionPlanningPipelineTest, RejectsPreCanceledGoalImmediately) {
+  const auto robot_model = BuildSyntheticArmModel();
+  ASSERT_NE(robot_model, nullptr);
+
+  auto node = std::make_shared<rclcpp::Node>("motion_pipeline_cancel_test");
+  MotionPlanningPipelineConfig cfg;
+  cfg.use_mock_hardware = true;
+  cfg.default_group_name = "arm";
+  cfg.canonical_joint_names = {"base_link-link1-joint", "link1-link2-joint"};
+  MotionPlanningPipeline pipeline(node, /*planning_scene_client=*/nullptr,
+                                  /*scene_synchronizer=*/nullptr,
+                                  /*object_world_stub=*/nullptr, cfg,
+                                  robot_model);
+
+  MotionPlanningPipeline::PlanMotionAction::Goal goal;
+  goal.group_name = "arm";
+  goal.target_type =
+      MotionPlanningPipeline::PlanMotionAction::Goal::TARGET_TYPE_JOINT;
+  goal.goal_joint_positions = {0.2, 0.0};
+
+  MotionPlanningPipeline::PlanMotionAction::Result result;
+  std::atomic<bool> cancel_requested{true};
+  pipeline.PlanMotion(goal, result, cancel_requested);
+  EXPECT_EQ(result.error_code.val, MoveItErrorCodes::PREEMPTED);
+  EXPECT_TRUE(result.waypoints.empty());
+}
+
+TEST(MotionPlanningPipelineTest, DisableCollisionCheckingUsesAllValidDetector) {
+  const auto robot_model = BuildSyntheticArmModel();
+  ASSERT_NE(robot_model, nullptr);
+
+  auto node = std::make_shared<rclcpp::Node>("motion_pipeline_allvalid_test");
+  MotionPlanningPipelineConfig cfg;
+  cfg.use_mock_hardware = true;
+  cfg.default_group_name = "arm";
+  MotionPlanningPipeline pipeline(node, /*planning_scene_client=*/nullptr,
+                                  /*scene_synchronizer=*/nullptr,
+                                  /*object_world_stub=*/nullptr, cfg,
+                                  robot_model);
+
+  auto scene = pipeline.GetBaseScene()->diff();
+  Eigen::Isometry3d blocker_pose = Eigen::Isometry3d::Identity();
+  blocker_pose.translation() = Eigen::Vector3d(0.5, 0.0, 0.0);
+  scene->getWorldNonConst()->addToObject(
+      "blocker", blocker_pose,
+      {std::make_shared<const shapes::Box>(0.2, 0.2, 0.2)},
+      {Eigen::Isometry3d::Identity()});
+
+  moveit::core::RobotState state(robot_model);
+  state.setToDefaultValues();
+  state.update();
+  ASSERT_TRUE(scene->isStateColliding(state, "arm"));
+
+  MotionPlanningPipeline::PlanMotionAction::Goal goal;
+  goal.disable_collision_checking = true;
+  pipeline.ApplyCollisionExclusions(goal, robot_model, "arm", *scene);
+
+  EXPECT_EQ(scene->getCollisionDetectorName(),
+            collision_detection::CollisionDetectorAllocatorAllValid::NAME);
+  EXPECT_FALSE(scene->isStateColliding(state, "arm"));
+}
+
+TEST(MotionPlanningPipelineTest,
+     DenseValidationRejectsThinObstacleBetweenCoarseWaypoints) {
+  const auto robot_model = BuildSyntheticArmModel();
+  ASSERT_NE(robot_model, nullptr);
+  const auto* arm_jmg = robot_model->getJointModelGroup("arm");
+  ASSERT_NE(arm_jmg, nullptr);
+
+  auto base_scene =
+      std::make_shared<planning_scene::PlanningScene>(robot_model);
+  auto scene = base_scene->diff();
+  Eigen::Isometry3d post_pose = Eigen::Isometry3d::Identity();
+  post_pose.translation() = Eigen::Vector3d(0.5, 0.0, 0.0);
+  scene->getWorldNonConst()->addToObject(
+      "thin_post", post_pose,
+      {std::make_shared<const shapes::Box>(0.04, 0.04, 0.20)},
+      {Eigen::Isometry3d::Identity()});
+
+  // Endpoints at -0.5 and +0.5 rad clear thin_post; midpoint 0.0 hits it.
+  robot_trajectory::RobotTrajectory coarse_traj(robot_model, arm_jmg);
+  moveit::core::RobotState s0(robot_model);
+  s0.setToDefaultValues();
+  s0.setJointGroupPositions(arm_jmg, std::vector<double>{-0.5, 0.0});
+  s0.update();
+  coarse_traj.addSuffixWayPoint(s0, 0.0);
+
+  moveit::core::RobotState s1(robot_model);
+  s1.setToDefaultValues();
+  s1.setJointGroupPositions(arm_jmg, std::vector<double>{0.5, 0.0});
+  s1.update();
+  coarse_traj.addSuffixWayPoint(s1, 0.1);
+
+  // Discrete validation misses the obstacle between the coarse waypoints.
+  ASSERT_TRUE(scene->isPathValid(coarse_traj, "arm"));
+
+  std::atomic<bool> cancel_requested{false};
+  int32_t out_code = MoveItErrorCodes::SUCCESS;
+  const absl::Status status =
+      MotionPlanningPipeline::ValidateTrajectoryDenseCollisions(
+          *scene, coarse_traj, arm_jmg, /*max_joint_step_rad=*/0.02,
+          cancel_requested, out_code);
+  EXPECT_FALSE(status.ok());
+  EXPECT_EQ(out_code, MoveItErrorCodes::INVALID_MOTION_PLAN);
+  EXPECT_NE(std::string(status.message()).find("thin_post"), std::string::npos);
+}
+
+TEST(MotionPlanningPipelineTest,
+     PerRequestContextCancelDoesNotTerminateConcurrentContext) {
+  auto ctx_a = std::make_shared<BlockingFakePlanningContext>("ctx_a");
+  auto ctx_b = std::make_shared<BlockingFakePlanningContext>("ctx_b");
+
+  std::atomic<bool> cancel_a{false};
+  std::atomic<bool> cancel_b{false};
+  planning_interface::MotionPlanResponse res_a;
+  planning_interface::MotionPlanResponse res_b;
+  int32_t code_a = MoveItErrorCodes::UNDEFINED;
+  int32_t code_b = MoveItErrorCodes::UNDEFINED;
+  absl::Status status_a;
+  absl::Status status_b;
+
+  std::thread t_a([&]() {
+    status_a = MotionPlanningPipeline::SolvePlanningContext(ctx_a, cancel_a,
+                                                            res_a, code_a);
+  });
+  std::thread t_b([&]() {
+    status_b = MotionPlanningPipeline::SolvePlanningContext(ctx_b, cancel_b,
+                                                            res_b, code_b);
+  });
+
+  ctx_a->WaitUntilStarted();
+  ctx_b->WaitUntilStarted();
+
+  cancel_a.store(true);
+  t_a.join();
+
+  EXPECT_EQ(status_a.code(), absl::StatusCode::kCancelled);
+  EXPECT_EQ(code_a, MoveItErrorCodes::PREEMPTED);
+  EXPECT_GE(ctx_a->terminated_count(), 1);
+  // Concurrent context B must remain completely unaffected.
+  EXPECT_EQ(ctx_b->terminated_count(), 0);
+
+  ctx_b->Release();
+  t_b.join();
+  EXPECT_TRUE(status_b.ok());
+  EXPECT_EQ(code_b, MoveItErrorCodes::SUCCESS);
+  EXPECT_EQ(ctx_b->terminated_count(), 0);
+}
+
+TEST(MotionPlanningPipelineTest,
+     MockModeUsePlanningSceneMsgReportsCollidingPairs) {
+  const auto robot_model = BuildSyntheticArmModel();
+  ASSERT_NE(robot_model, nullptr);
+
+  auto server_node =
+      std::make_shared<rclcpp::Node>("motion_pipeline_scene_srv_test");
+  auto client_node =
+      std::make_shared<rclcpp::Node>("motion_pipeline_scene_cli_test");
+  auto srv = server_node->create_service<moveit_msgs::srv::GetPlanningScene>(
+      "/test_get_planning_scene_diff",
+      [](const std::shared_ptr<moveit_msgs::srv::GetPlanningScene::Request>,
+         std::shared_ptr<moveit_msgs::srv::GetPlanningScene::Response> resp) {
+        resp->scene.is_diff = true;
+        resp->scene.robot_state.is_diff = true;
+        moveit_msgs::msg::CollisionObject co;
+        co.header.frame_id = "base_link";
+        co.id = "blocker";
+        co.operation = moveit_msgs::msg::CollisionObject::ADD;
+        shape_msgs::msg::SolidPrimitive box;
+        box.type = shape_msgs::msg::SolidPrimitive::BOX;
+        box.dimensions = {0.2, 0.2, 0.2};
+        co.primitives.push_back(box);
+        geometry_msgs::msg::Pose pose;
+        pose.position.x = 0.5;
+        pose.orientation.w = 1.0;
+        co.primitive_poses.push_back(pose);
+        resp->scene.world.collision_objects.push_back(std::move(co));
+      });
+  auto client = client_node->create_client<moveit_msgs::srv::GetPlanningScene>(
+      "/test_get_planning_scene_diff");
+
+  rclcpp::executors::SingleThreadedExecutor exec;
+  exec.add_node(server_node);
+  exec.add_node(client_node);
+  std::thread spin_thread([&exec]() { exec.spin(); });
+
+  MotionPlanningPipelineConfig cfg;
+  cfg.use_mock_hardware = true;
+  cfg.default_group_name = "arm";
+  cfg.canonical_joint_names = {"base_link-link1-joint", "link1-link2-joint"};
+  cfg.ros_service_call_timeout_sec = 2.0;
+  MotionPlanningPipeline pipeline(client_node, client,
+                                  /*scene_synchronizer=*/nullptr,
+                                  /*object_world_stub=*/nullptr, cfg,
+                                  robot_model);
+
+  MotionPlanningPipeline::PlanMotionAction::Goal goal;
+  goal.group_name = "arm";
+  goal.start_joint_positions = {0.0, 0.0};
+  goal.target_type =
+      MotionPlanningPipeline::PlanMotionAction::Goal::TARGET_TYPE_JOINT;
+  goal.goal_joint_positions = {0.3, 0.0};
+
+  MotionPlanningPipeline::PlanMotionAction::Result result;
+  std::atomic<bool> cancel_requested{false};
+  pipeline.PlanMotion(goal, result, cancel_requested);
+
+  exec.cancel();
+  if (spin_thread.joinable()) {
+    spin_thread.join();
+  }
+
+  EXPECT_EQ(result.error_code.val, MoveItErrorCodes::START_STATE_IN_COLLISION);
+  EXPECT_NE(result.error_message.find("blocker"), std::string::npos);
+  EXPECT_NE(result.error_message.find("link2"), std::string::npos);
+}
+
+TEST(MotionPlanningPipelineTest,
+     ExtractCanonicalGeometricWaypointsKeepsExactFinalWaypointWhenClose) {
+  const auto robot_model = BuildSyntheticArmModel();
+  ASSERT_NE(robot_model, nullptr);
+  const auto* arm_jmg = robot_model->getJointModelGroup("arm");
+  ASSERT_NE(arm_jmg, nullptr);
+
+  const std::vector<std::string> canonical = {"base_link-link1-joint",
+                                              "link1-link2-joint"};
+  robot_trajectory::RobotTrajectory traj(robot_model, arm_jmg);
+
+  moveit::core::RobotState s0(robot_model);
+  s0.setToDefaultValues();
+  s0.setJointGroupPositions(arm_jmg, std::vector<double>{0.0, 0.0});
+  traj.addSuffixWayPoint(s0, 0.0);
+
+  moveit::core::RobotState s1(s0);
+  s1.setJointGroupPositions(arm_jmg, std::vector<double>{0.5, -0.2});
+  traj.addSuffixWayPoint(s1, 0.1);
+
+  // Final waypoint is within epsilon_rad of s1; it must replace s1 so the
+  // exact final position is preserved without duplicating the waypoint.
+  moveit::core::RobotState s2(s0);
+  s2.setJointGroupPositions(arm_jmg, std::vector<double>{0.5 + 5e-7, -0.2});
+  traj.addSuffixWayPoint(s2, 0.2);
+
+  std::vector<moveit_planning_interfaces::msg::JointWaypoint> waypoints;
+  ASSERT_TRUE(MotionPlanningPipeline::ExtractCanonicalGeometricWaypoints(
+                  traj, canonical, waypoints, /*epsilon_rad=*/1e-6)
+                  .ok());
+  ASSERT_EQ(waypoints.size(), 2u);
+  EXPECT_NEAR(waypoints[0].positions[0], 0.0, 1e-12);
+  EXPECT_NEAR(waypoints[1].positions[0], 0.5 + 5e-7, 1e-12);
+  EXPECT_NEAR(waypoints[1].positions[1], -0.2, 1e-12);
+}
+
+TEST(MotionPlanningPipelineTest,
+     ApplyCollisionExclusionsAllowsPairwiseAcmCollisions) {
+  const auto robot_model = BuildSyntheticArmModel();
+  ASSERT_NE(robot_model, nullptr);
+
+  auto node = std::make_shared<rclcpp::Node>("motion_pipeline_acm_test");
+  MotionPlanningPipelineConfig cfg;
+  cfg.use_mock_hardware = true;
+  cfg.default_group_name = "arm";
+  cfg.default_robot_object_name = "synthetic_robot";
+  MotionPlanningPipeline pipeline(node, /*planning_scene_client=*/nullptr,
+                                  /*scene_synchronizer=*/nullptr,
+                                  /*object_world_stub=*/nullptr, cfg,
+                                  robot_model);
+
+  auto scene = pipeline.GetBaseScene()->diff();
+  Eigen::Isometry3d blocker_pose = Eigen::Isometry3d::Identity();
+  blocker_pose.translation() = Eigen::Vector3d(0.5, 0.0, 0.0);
+  scene->getWorldNonConst()->addToObject(
+      "blocker/body", blocker_pose,
+      {std::make_shared<const shapes::Box>(0.2, 0.2, 0.2)},
+      {Eigen::Isometry3d::Identity()});
+
+  moveit::core::RobotState state(robot_model);
+  state.setToDefaultValues();
+  state.update();
+  ASSERT_TRUE(scene->isStateColliding(state, "arm"));
+
+  MotionPlanningPipeline::PlanMotionAction::Goal goal;
+  goal.disable_collision_checking = false;
+  moveit_planning_interfaces::msg::CollisionExclusionPair pair;
+  pair.object_a = "synthetic_robot";
+  pair.object_b = "blocker";
+  goal.excluded_collision_pairs.push_back(pair);
+
+  pipeline.ApplyCollisionExclusions(goal, robot_model, "arm", *scene);
+  EXPECT_NE(scene->getCollisionDetectorName(),
+            collision_detection::CollisionDetectorAllocatorAllValid::NAME);
+  EXPECT_FALSE(scene->isStateColliding(state, "arm"));
+}
+
+class FakeObjectWorldService final
+    : public intrinsic_proto::world::ObjectWorldService::Service {
+ public:
+  grpc::Status GetObject(
+      grpc::ServerContext* context,
+      const intrinsic_proto::world::GetObjectRequest* request,
+      intrinsic_proto::world::Object* response) override {
+    saw_deadline_ =
+        saw_deadline_ &&
+        (context->deadline() != std::chrono::system_clock::time_point::max());
+    if (request->object().id() == intrinsic::RootObjectId().value()) {
+      *response = root_obj;
+      return grpc::Status::OK;
+    }
+    if (request->object().by_name().object_name() == robot_obj.name()) {
+      *response = robot_obj;
+      return grpc::Status::OK;
+    }
+    return grpc::Status(grpc::StatusCode::NOT_FOUND, "Object not found.");
+  }
+
+  grpc::Status ListObjects(
+      grpc::ServerContext* context,
+      const intrinsic_proto::world::ListObjectsRequest* /*request*/,
+      intrinsic_proto::world::ListObjectsResponse* response) override {
+    saw_deadline_ =
+        saw_deadline_ &&
+        (context->deadline() != std::chrono::system_clock::time_point::max());
+    for (const auto& obj : objects) {
+      *response->add_objects() = obj;
+    }
+    return grpc::Status::OK;
+  }
+
+  grpc::Status GetTransform(
+      grpc::ServerContext* context,
+      const intrinsic_proto::world::GetTransformRequest* request,
+      intrinsic_proto::world::GetTransformResponse* response) override {
+    saw_deadline_ =
+        saw_deadline_ &&
+        (context->deadline() != std::chrono::system_clock::time_point::max());
+    if (fail_obstacle_transform && request->node_b().id() != robot_obj.id()) {
+      return grpc::Status(grpc::StatusCode::UNAVAILABLE,
+                          "Simulated transform query failure.");
+    }
+    auto it = transforms.find(request->node_b().id());
+    const intrinsic::Pose3d pose =
+        (it != transforms.end()) ? it->second : intrinsic::Pose3d::Identity();
+    auto* out = response->mutable_a_t_b();
+    out->mutable_position()->set_x(pose.translation().x());
+    out->mutable_position()->set_y(pose.translation().y());
+    out->mutable_position()->set_z(pose.translation().z());
+    out->mutable_orientation()->set_x(pose.quaternion().x());
+    out->mutable_orientation()->set_y(pose.quaternion().y());
+    out->mutable_orientation()->set_z(pose.quaternion().z());
+    out->mutable_orientation()->set_w(pose.quaternion().w());
+    return grpc::Status::OK;
+  }
+
+  intrinsic_proto::world::Object root_obj;
+  intrinsic_proto::world::Object robot_obj;
+  std::vector<intrinsic_proto::world::Object> objects;
+  std::unordered_map<std::string, intrinsic::Pose3d> transforms;
+  bool fail_obstacle_transform = false;
+  bool saw_deadline_ = true;
+};
+
+intrinsic_proto::world::Object MakeRootObjectProto() {
+  intrinsic_proto::world::Object root;
+  root.set_id(intrinsic::RootObjectId().value());
+  root.set_name("root");
+  root.set_type(intrinsic_proto::world::ObjectType::ROOT);
+  return root;
+}
+
+intrinsic_proto::world::Object MakeRobotObjectProto(
+    const std::string& name, const std::vector<double>& joints) {
+  intrinsic_proto::world::Object robot;
+  robot.set_id("robot-id");
+  robot.set_name(name);
+  robot.mutable_parent()->set_id(intrinsic::RootObjectId().value());
+  robot.set_type(intrinsic_proto::world::ObjectType::KINEMATIC_OBJECT);
+  robot.mutable_object_component()
+      ->mutable_parent_t_this()
+      ->mutable_orientation()
+      ->set_w(1.0);
+  auto* ko = robot.mutable_kinematic_object_component();
+  for (double q : joints) {
+    ko->add_joint_positions(q);
+    auto* sys_lim = ko->mutable_joint_system_limits();
+    sys_lim->mutable_min_position()->add_values(-3.14);
+    sys_lim->mutable_max_position()->add_values(3.14);
+    auto* app_lim = ko->mutable_joint_application_limits();
+    app_lim->mutable_min_position()->add_values(-3.14);
+    app_lim->mutable_max_position()->add_values(3.14);
+  }
+  return robot;
+}
+
+intrinsic_proto::world::Object MakeBoxObstacleProto(const std::string& id,
+                                                    const std::string& name,
+                                                    double sx, double sy,
+                                                    double sz) {
+  intrinsic_proto::world::Object obj;
+  obj.set_id(id);
+  obj.set_name(name);
+  obj.mutable_parent()->set_id(intrinsic::RootObjectId().value());
+  obj.set_type(intrinsic_proto::world::ObjectType::PHYSICAL_OBJECT);
+  obj.mutable_object_component()
+      ->mutable_parent_t_this()
+      ->mutable_orientation()
+      ->set_w(1.0);
+  auto& entity = (*obj.mutable_entities())["body-id"];
+  entity.set_id("body-id");
+  entity.set_name("body");
+  auto& coll = (*entity.mutable_geometry_component()
+                     ->mutable_named_geometries())["Intrinsic_Collision"];
+  auto& tgeom = (*coll.mutable_named_geometries())["box0"];
+  auto* prim = tgeom.mutable_geometry()
+                   ->mutable_inline_geometry_data()
+                   ->mutable_exact_geometry()
+                   ->mutable_primitive_set()
+                   ->add_primitives();
+  auto* box = prim->mutable_shape()->mutable_box()->mutable_size();
+  box->set_x(sx);
+  box->set_y(sy);
+  box->set_z(sz);
+  return obj;
+}
+
+intrinsic_proto::world::Object MakeMeshObstacleProto(const std::string& id,
+                                                     const std::string& name) {
+  intrinsic_proto::world::Object obj;
+  obj.set_id(id);
+  obj.set_name(name);
+  obj.mutable_parent()->set_id(intrinsic::RootObjectId().value());
+  obj.set_type(intrinsic_proto::world::ObjectType::PHYSICAL_OBJECT);
+  obj.mutable_object_component()
+      ->mutable_parent_t_this()
+      ->mutable_orientation()
+      ->set_w(1.0);
+  auto& entity = (*obj.mutable_entities())["mesh-entity-id"];
+  entity.set_id("mesh-entity-id");
+  entity.set_name("mesh");
+  auto& coll = (*entity.mutable_geometry_component()
+                     ->mutable_named_geometries())["Intrinsic_Collision"];
+  auto& tgeom = (*coll.mutable_named_geometries())["mesh0"];
+  tgeom.mutable_geometry()->mutable_geo_ref()->set_exact_geometry_ref(
+      "exact-ref-1");
+  tgeom.mutable_geometry()->mutable_geo_ref()->set_renderable_ref(
+      "render-ref-1");
+  return obj;
+}
+
+TEST(MotionPlanningPipelineTest,
+     PopulateSceneFromObjectWorldValidPrimitiveAndFailClosedCases) {
+  const auto robot_model = BuildSyntheticArmModel();
+  ASSERT_NE(robot_model, nullptr);
+
+  FakeObjectWorldService fake_service;
+  fake_service.root_obj = MakeRootObjectProto();
+  fake_service.robot_obj = MakeRobotObjectProto("synthetic_robot", {0.0, 0.0});
+  fake_service.objects = {
+      fake_service.root_obj, fake_service.robot_obj,
+      MakeBoxObstacleProto("box-id", "table_box", 0.2, 0.2, 0.2)};
+  fake_service.transforms["robot-id"] = intrinsic::Pose3d::Identity();
+  fake_service.transforms["box-id"] =
+      intrinsic::Pose3d(intrinsic::eigenmath::Vector3d(0.5, 0.0, 0.0));
+
+  grpc::ServerBuilder builder;
+  builder.RegisterService(&fake_service);
+  auto server = builder.BuildAndStart();
+  ASSERT_NE(server, nullptr);
+  auto channel = server->InProcessChannel(grpc::ChannelArguments());
+  std::shared_ptr<MotionPlanningPipeline::ObjectWorldStub> stub =
+      intrinsic_proto::world::ObjectWorldService::NewStub(channel);
+
+  auto node = std::make_shared<rclcpp::Node>("motion_pipeline_ow_test");
+  MotionPlanningPipelineConfig cfg;
+  cfg.use_mock_hardware = false;
+  cfg.publish_robot_base_tf = false;
+  cfg.default_group_name = "arm";
+  cfg.default_tool_frame = "link2";
+  cfg.default_robot_object_name = "synthetic_robot";
+  cfg.canonical_joint_names = {"base_link-link1-joint", "link1-link2-joint"};
+  MotionPlanningPipeline pipeline(node, /*planning_scene_client=*/nullptr,
+                                  /*scene_synchronizer=*/nullptr, stub, cfg,
+                                  robot_model);
+
+  MotionPlanningPipeline::PlanMotionAction::Goal goal;
+  goal.group_name = "arm";
+  goal.target_type =
+      MotionPlanningPipeline::PlanMotionAction::Goal::TARGET_TYPE_JOINT;
+  goal.goal_joint_positions = {0.3, 0.0};
+
+  // 1. Valid primitive obstacle populates scene and collides with link2 at
+  // 0.5m.
+  {
+    MotionPlanningPipeline::PlanMotionAction::Result result;
+    std::atomic<bool> cancel{false};
+    pipeline.PlanMotion(goal, result, cancel);
+    EXPECT_EQ(result.error_code.val,
+              MoveItErrorCodes::START_STATE_IN_COLLISION);
+    EXPECT_NE(result.error_message.find("table_box/body"), std::string::npos);
+    EXPECT_TRUE(fake_service.saw_deadline_);
+  }
+
+  // 2. Missing transform fails closed with FAILURE.
+  fake_service.fail_obstacle_transform = true;
+  {
+    MotionPlanningPipeline::PlanMotionAction::Result result;
+    std::atomic<bool> cancel{false};
+    pipeline.PlanMotion(goal, result, cancel);
+    EXPECT_EQ(result.error_code.val, MoveItErrorCodes::FAILURE);
+    EXPECT_NE(result.error_message.find("Failed to query root transform"),
+              std::string::npos);
+  }
+  fake_service.fail_obstacle_transform = false;
+
+  // 3. Mesh obstacle with null MoveitSceneSynchronizer fails closed (B3).
+  fake_service.objects = {fake_service.root_obj, fake_service.robot_obj,
+                          MakeMeshObstacleProto("mesh-id", "mesh_part")};
+  {
+    MotionPlanningPipeline::PlanMotionAction::Result result;
+    std::atomic<bool> cancel{false};
+    pipeline.PlanMotion(goal, result, cancel);
+    EXPECT_EQ(result.error_code.val, MoveItErrorCodes::FAILURE);
+    EXPECT_NE(result.error_message.find("MoveitSceneSynchronizer unavailable"),
+              std::string::npos);
+  }
+
+  // 4. Non-finite start joint fails closed with InvalidArgument / FAILURE.
+  fake_service.objects = {fake_service.root_obj, fake_service.robot_obj};
+  {
+    MotionPlanningPipeline::PlanMotionAction::Goal nan_goal = goal;
+    nan_goal.start_joint_positions = {std::numeric_limits<double>::quiet_NaN(),
+                                      0.0};
+    MotionPlanningPipeline::PlanMotionAction::Result result;
+    std::atomic<bool> cancel{false};
+    pipeline.PlanMotion(nan_goal, result, cancel);
+    EXPECT_EQ(result.error_code.val, MoveItErrorCodes::FAILURE);
+    EXPECT_NE(result.error_message.find("non-finite"), std::string::npos);
+  }
+
+  server->Shutdown();
+}
+
+moveit::core::RobotModelPtr BuildCartesian4DofTestModel() {
+  static constexpr const char* kUrdf = R"(
+    <robot name="cartesian_4dof">
+      <link name="base_link"/>
+      <link name="x_link"/>
+      <link name="y_link"/>
+      <link name="z_link"/>
+      <link name="link2"/>
+      <joint name="jx" type="prismatic">
+        <parent link="base_link"/><child link="x_link"/>
+        <axis xyz="1 0 0"/>
+        <limit lower="-2.0" upper="2.0" effort="10" velocity="2.0"/>
+      </joint>
+      <joint name="jy" type="prismatic">
+        <parent link="x_link"/><child link="y_link"/>
+        <axis xyz="0 1 0"/>
+        <limit lower="-2.0" upper="2.0" effort="10" velocity="2.0"/>
+      </joint>
+      <joint name="jz" type="prismatic">
+        <parent link="y_link"/><child link="z_link"/>
+        <axis xyz="0 0 1"/>
+        <limit lower="-2.0" upper="2.0" effort="10" velocity="2.0"/>
+      </joint>
+      <joint name="jrz" type="revolute">
+        <parent link="z_link"/><child link="link2"/>
+        <axis xyz="0 0 1"/>
+        <limit lower="-6.2832" upper="6.2832" effort="10" velocity="2.0"/>
+      </joint>
+    </robot>)";
+  static constexpr const char* kSrdf = R"(
+    <robot name="cartesian_4dof">
+      <group name="arm">
+        <chain base_link="base_link" tip_link="link2"/>
+      </group>
+    </robot>)";
+  const auto urdf_model = urdf::parseURDF(kUrdf);
+  if (!urdf_model) {
+    return nullptr;
+  }
+  auto srdf_model = std::make_shared<srdf::Model>();
+  if (!srdf_model->initString(*urdf_model, kSrdf)) {
+    return nullptr;
+  }
+  return std::make_shared<moveit::core::RobotModel>(urdf_model, srdf_model);
+}
+
+class AnalyticalCartesian4DofSolver : public kinematics::KinematicsBase {
+ public:
+  void Configure(const moveit::core::RobotModel& robot_model) {
+    storeValues(robot_model, "arm", "base_link", {"link2"}, 0.01);
+  }
+
+  bool getPositionIK(const geometry_msgs::msg::Pose& ik_pose,
+                     const std::vector<double>& ik_seed_state,
+                     std::vector<double>& solution,
+                     moveit_msgs::msg::MoveItErrorCodes& error_code,
+                     const kinematics::KinematicsQueryOptions&) const override {
+    const Eigen::Quaterniond q(ik_pose.orientation.w, ik_pose.orientation.x,
+                               ik_pose.orientation.y, ik_pose.orientation.z);
+    const Eigen::Vector3d x_axis = q.normalized() * Eigen::Vector3d::UnitX();
+    double yaw = std::atan2(x_axis.y(), x_axis.x());
+    if (ik_seed_state.size() == 4) {
+      while (yaw - ik_seed_state[3] > M_PI) {
+        yaw -= 2.0 * M_PI;
+      }
+      while (yaw - ik_seed_state[3] < -M_PI) {
+        yaw += 2.0 * M_PI;
+      }
+    }
+    solution = {ik_pose.position.x, ik_pose.position.y, ik_pose.position.z,
+                yaw};
+    error_code.val = MoveItErrorCodes::SUCCESS;
+    return true;
+  }
+
+  bool searchPositionIK(
+      const geometry_msgs::msg::Pose& ik_pose,
+      const std::vector<double>& ik_seed_state, double,
+      std::vector<double>& solution,
+      moveit_msgs::msg::MoveItErrorCodes& error_code,
+      const kinematics::KinematicsQueryOptions& options) const override {
+    return getPositionIK(ik_pose, ik_seed_state, solution, error_code, options);
+  }
+
+  bool searchPositionIK(
+      const geometry_msgs::msg::Pose& ik_pose,
+      const std::vector<double>& ik_seed_state, double,
+      const std::vector<double>&, std::vector<double>& solution,
+      moveit_msgs::msg::MoveItErrorCodes& error_code,
+      const kinematics::KinematicsQueryOptions& options) const override {
+    return getPositionIK(ik_pose, ik_seed_state, solution, error_code, options);
+  }
+
+  bool searchPositionIK(
+      const geometry_msgs::msg::Pose& ik_pose,
+      const std::vector<double>& ik_seed_state, double,
+      std::vector<double>& solution, const IKCallbackFn& solution_callback,
+      moveit_msgs::msg::MoveItErrorCodes& error_code,
+      const kinematics::KinematicsQueryOptions& options) const override {
+    if (!getPositionIK(ik_pose, ik_seed_state, solution, error_code, options)) {
+      return false;
+    }
+    if (solution_callback) {
+      solution_callback(ik_pose, solution, error_code);
+      return error_code.val == MoveItErrorCodes::SUCCESS;
+    }
+    return true;
+  }
+
+  bool searchPositionIK(
+      const geometry_msgs::msg::Pose& ik_pose,
+      const std::vector<double>& ik_seed_state, double,
+      const std::vector<double>&, std::vector<double>& solution,
+      const IKCallbackFn& solution_callback,
+      moveit_msgs::msg::MoveItErrorCodes& error_code,
+      const kinematics::KinematicsQueryOptions& options) const override {
+    return searchPositionIK(ik_pose, ik_seed_state, 0.0, solution,
+                            solution_callback, error_code, options);
+  }
+
+  bool getPositionFK(const std::vector<std::string>&,
+                     const std::vector<double>&,
+                     std::vector<geometry_msgs::msg::Pose>&) const override {
+    return false;
+  }
+
+  const std::vector<std::string>& getJointNames() const override {
+    return joint_names_;
+  }
+
+  const std::vector<std::string>& getLinkNames() const override {
+    return link_names_;
+  }
+
+ private:
+  std::vector<std::string> joint_names_{"jx", "jy", "jz", "jrz"};
+  std::vector<std::string> link_names_{"link2"};
+};
+
+TEST(MotionPlanningPipelineTest,
+     PlanMotionCartesianTargetsRelativeFramesOffsetAndUnsupportedLinearPipe) {
+  const auto robot_model = BuildCartesian4DofTestModel();
+  ASSERT_NE(robot_model, nullptr);
+  auto* arm_jmg = robot_model->getJointModelGroup("arm");
+  ASSERT_NE(arm_jmg, nullptr);
+  arm_jmg->setSolverAllocators([](const moveit::core::JointModelGroup* jmg)
+                                   -> kinematics::KinematicsBasePtr {
+    auto solver = std::make_shared<AnalyticalCartesian4DofSolver>();
+    solver->Configure(jmg->getParentModel());
+    return solver;
+  });
+
+  // Non-identity root_t_robot: translation (1, 2, 0) + 180 deg Z yaw.
+  // With publish_robot_base_tf=false, base_link_t_root = root_t_robot^-1,
+  // mapping root (x, y, z) -> base_link (-(x - 1), -(y - 2), z) with 180 deg Z.
+  FakeObjectWorldService fake_service;
+  fake_service.root_obj = MakeRootObjectProto();
+  fake_service.robot_obj =
+      MakeRobotObjectProto("synthetic_robot", {0.5, 0.0, 0.0, 0.0});
+  fake_service.objects = {fake_service.root_obj, fake_service.robot_obj};
+  const intrinsic::eigenmath::Quaterniond yaw_180(
+      intrinsic::eigenmath::AngleAxisd(
+          M_PI, intrinsic::eigenmath::Vector3d::UnitZ()));
+  fake_service.transforms["robot-id"] =
+      intrinsic::Pose3d(yaw_180, intrinsic::eigenmath::Vector3d(1.0, 2.0, 0.0));
+
+  grpc::ServerBuilder builder;
+  builder.RegisterService(&fake_service);
+  auto server = builder.BuildAndStart();
+  ASSERT_NE(server, nullptr);
+  auto channel = server->InProcessChannel(grpc::ChannelArguments());
+  std::shared_ptr<MotionPlanningPipeline::ObjectWorldStub> stub =
+      intrinsic_proto::world::ObjectWorldService::NewStub(channel);
+
+  auto node = std::make_shared<rclcpp::Node>("motion_pipeline_cart_test");
+  MotionPlanningPipelineConfig cfg;
+  cfg.use_mock_hardware = false;
+  cfg.publish_robot_base_tf = false;
+  cfg.default_group_name = "arm";
+  cfg.default_tool_frame = "link2";
+  cfg.default_robot_object_name = "synthetic_robot";
+  cfg.canonical_joint_names = {"jx", "jy", "jz", "jrz"};
+  MotionPlanningPipeline pipeline(node, /*planning_scene_client=*/nullptr,
+                                  /*scene_synchronizer=*/nullptr, stub, cfg,
+                                  robot_model);
+
+  // 1. Unsupported planning_pipeline for MOTION_TYPE_LINEAR ->
+  // INVALID_GOAL_CONSTRAINTS.
+  {
+    MotionPlanningPipeline::PlanMotionAction::Goal goal;
+    goal.group_name = "arm";
+    goal.tool_frame = "link2";
+    goal.tool_frame_offset.position.z = 0.05;
+    goal.tool_frame_offset.orientation.w = 1.0;
+    goal.motion_type =
+        MotionPlanningPipeline::PlanMotionAction::Goal::MOTION_TYPE_LINEAR;
+    goal.planning_pipeline = "unsupported_linear_pipe";
+    goal.target_type = MotionPlanningPipeline::PlanMotionAction::Goal::
+        TARGET_TYPE_CARTESIAN_POSE;
+    goal.target_pose.header.frame_id = "world";
+    goal.target_pose.pose.position.x = 0.5;
+    goal.target_pose.pose.orientation.w = 1.0;
+
+    MotionPlanningPipeline::PlanMotionAction::Result result;
+    std::atomic<bool> cancel{false};
+    pipeline.PlanMotion(goal, result, cancel);
+    EXPECT_EQ(result.error_code.val,
+              MoveItErrorCodes::INVALID_GOAL_CONSTRAINTS);
+    EXPECT_NE(result.error_message.find("unsupported_linear_pipe"),
+              std::string::npos);
+  }
+
+  // 2. TARGET_TYPE_CARTESIAN_POSE in world/root applies base_link_t_root and
+  // link_offset.inverse(); base_link uses target directly.
+  for (const std::string& frame_id : {"world", "root"}) {
+    MotionPlanningPipeline::PlanMotionAction::Goal goal;
+    goal.group_name = "arm";
+    goal.tool_frame = "link2";
+    goal.tool_frame_offset.position.x = 0.02;
+    goal.tool_frame_offset.orientation.w = 1.0;
+    goal.motion_type =
+        MotionPlanningPipeline::PlanMotionAction::Goal::MOTION_TYPE_LINEAR;
+    goal.planning_pipeline = "cartesian";
+    goal.target_type = MotionPlanningPipeline::PlanMotionAction::Goal::
+        TARGET_TYPE_CARTESIAN_POSE;
+    goal.target_pose.header.frame_id = frame_id;
+    // Target has 180 deg Z yaw in root so in base_link it aligns with identity
+    // orientation, and position (0.44, 2.0, 0.0) maps to base_link
+    // (0.56, 0.0, 0.0). Subtracting link_offset (+0.02 in x) yields tool
+    // target x = 0.54 in base_link.
+    goal.target_pose.pose.position.x = 0.44;
+    goal.target_pose.pose.position.y = 2.0;
+    goal.target_pose.pose.orientation.z = 1.0;
+    goal.target_pose.pose.orientation.w = 0.0;
+
+    MotionPlanningPipeline::PlanMotionAction::Result result;
+    std::atomic<bool> cancel{false};
+    pipeline.PlanMotion(goal, result, cancel);
+    EXPECT_EQ(result.error_code.val, MoveItErrorCodes::SUCCESS)
+        << "frame_id=" << frame_id << " msg=" << result.error_message;
+    ASSERT_FALSE(result.waypoints.empty());
+    ASSERT_EQ(result.waypoints.back().positions.size(), 4u);
+    EXPECT_NEAR(result.waypoints.back().positions[0], 0.54, 1e-4)
+        << "frame_id=" << frame_id;
+    EXPECT_NEAR(result.waypoints.back().positions[1], 0.0, 1e-4);
+    EXPECT_NEAR(result.waypoints.back().positions[2], 0.0, 1e-4);
+  }
+
+  {
+    MotionPlanningPipeline::PlanMotionAction::Goal goal;
+    goal.group_name = "arm";
+    goal.tool_frame = "link2";
+    goal.tool_frame_offset.position.x = 0.02;
+    goal.tool_frame_offset.orientation.w = 1.0;
+    goal.motion_type =
+        MotionPlanningPipeline::PlanMotionAction::Goal::MOTION_TYPE_LINEAR;
+    goal.planning_pipeline = "cartesian";
+    goal.target_type = MotionPlanningPipeline::PlanMotionAction::Goal::
+        TARGET_TYPE_CARTESIAN_POSE;
+    goal.target_pose.header.frame_id = "base_link";
+    goal.target_pose.pose.position.x = 0.58;
+    goal.target_pose.pose.orientation.w = 1.0;
+
+    MotionPlanningPipeline::PlanMotionAction::Result result;
+    std::atomic<bool> cancel{false};
+    pipeline.PlanMotion(goal, result, cancel);
+    EXPECT_EQ(result.error_code.val, MoveItErrorCodes::SUCCESS)
+        << "msg=" << result.error_message;
+    ASSERT_FALSE(result.waypoints.empty());
+    ASSERT_EQ(result.waypoints.back().positions.size(), 4u);
+    EXPECT_NEAR(result.waypoints.back().positions[0], 0.56, 1e-4);
+    EXPECT_NEAR(result.waypoints.back().positions[1], 0.0, 1e-4);
+  }
+
+  // 3. TARGET_TYPE_RELATIVE_CARTESIAN_POSE shifts -0.05 in base_link.x for
+  // world/root (180 deg Z yaw) and +0.05 in base_link.x for base_link.
+  for (const auto& [ref_frame, expected_x] :
+       std::vector<std::pair<std::string, double>>{
+           {"world", 0.45}, {"root", 0.45}, {"base_link", 0.55}}) {
+    MotionPlanningPipeline::PlanMotionAction::Goal goal;
+    goal.group_name = "arm";
+    goal.tool_frame = "link2";
+    goal.tool_frame_offset.position.z = 0.03;
+    goal.tool_frame_offset.orientation.w = 1.0;
+    goal.motion_type =
+        MotionPlanningPipeline::PlanMotionAction::Goal::MOTION_TYPE_LINEAR;
+    goal.planning_pipeline = "cartesian";
+    goal.target_type = MotionPlanningPipeline::PlanMotionAction::Goal::
+        TARGET_TYPE_RELATIVE_CARTESIAN_POSE;
+    goal.relative_reference_frame = ref_frame;
+    goal.relative_pose.position.x = 0.05;
+    goal.relative_pose.orientation.w = 1.0;
+
+    MotionPlanningPipeline::PlanMotionAction::Result result;
+    std::atomic<bool> cancel{false};
+    pipeline.PlanMotion(goal, result, cancel);
+    EXPECT_EQ(result.error_code.val, MoveItErrorCodes::SUCCESS)
+        << "ref_frame=" << ref_frame << " msg=" << result.error_message;
+    ASSERT_FALSE(result.waypoints.empty());
+    ASSERT_EQ(result.waypoints.back().positions.size(), 4u);
+    EXPECT_NEAR(result.waypoints.back().positions[0], expected_x, 1e-4)
+        << "ref_frame=" << ref_frame;
+    EXPECT_NEAR(result.waypoints.back().positions[1], 0.0, 1e-4);
+    EXPECT_NEAR(result.waypoints.back().positions[2], 0.0, 1e-4);
+  }
+
+  server->Shutdown();
+}
+
+}  // namespace
+}  // namespace moveit_planning_service
+
+int main(int argc, char** argv) {
+  ::testing::InitGoogleTest(&argc, argv);
+  if (!rclcpp::ok()) {
+    rclcpp::init(argc, argv);
+  }
+  const int rc = RUN_ALL_TESTS();
+  if (rclcpp::ok()) {
+    rclcpp::shutdown();
+  }
+  return rc;
+}

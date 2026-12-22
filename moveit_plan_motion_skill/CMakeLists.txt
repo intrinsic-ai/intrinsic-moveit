@@ -24,7 +24,10 @@ find_package(ament_cmake REQUIRED)
 find_package(abseil_cpp_vendor REQUIRED)
 find_package(absl REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(rclcpp_action REQUIRED)
+find_package(geometry_msgs REQUIRED)
 find_package(moveit_msgs REQUIRED)
+find_package(moveit_planning_interfaces REQUIRED)
 
 # Intrinsic Dependencies
 find_package(intrinsic_sdk_cmake REQUIRED)
@@ -61,33 +64,51 @@ install(
   DESTINATION share/${PROJECT_NAME}
 )
 
-add_executable(moveit_plan_motion_skill_main
+add_library(moveit_plan_motion_skill
   src/moveit_plan_motion_skill/moveit_plan_motion_skill.cpp
-  ${CMAKE_CURRENT_BINARY_DIR}/moveit_plan_motion_skill_main.cc
 )
-
-target_include_directories(moveit_plan_motion_skill_main
-  PRIVATE
+target_include_directories(moveit_plan_motion_skill
+  PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${CMAKE_CURRENT_SOURCE_DIR}/src/moveit_plan_motion_skill
   ${CMAKE_CURRENT_BINARY_DIR}
   ${CMAKE_CURRENT_BINARY_DIR}/src/moveit_plan_motion_skill
 )
-
-target_link_libraries(moveit_plan_motion_skill_main
+target_link_libraries(moveit_plan_motion_skill
+  PUBLIC
   intrinsic_sdk_cmake::intrinsic_sdk_cmake
   moveit_plan_motion_skill_protos
   rclcpp::rclcpp
+  rclcpp_action::rclcpp_action
   absl::log
   absl::strings
+  absl::time
+  ${geometry_msgs_TARGETS}
   ${moveit_msgs_TARGETS}
+  ${moveit_planning_interfaces_TARGETS}
 )
+add_dependencies(moveit_plan_motion_skill moveit_plan_motion_skill_config)
 
-add_dependencies(moveit_plan_motion_skill_main moveit_plan_motion_skill_config)
+add_executable(moveit_plan_motion_skill_main
+  ${CMAKE_CURRENT_BINARY_DIR}/moveit_plan_motion_skill_main.cc
+)
+target_link_libraries(moveit_plan_motion_skill_main
+  moveit_plan_motion_skill
+)
 
 install(
-  TARGETS moveit_plan_motion_skill_main
+  TARGETS moveit_plan_motion_skill moveit_plan_motion_skill_main
   DESTINATION lib/${PROJECT_NAME}
 )
+
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(moveit_plan_motion_skill_test
+    test/moveit_plan_motion_skill_test.cpp
+  )
+  target_link_libraries(moveit_plan_motion_skill_test
+    moveit_plan_motion_skill
+  )
+endif()
 
 ament_package()

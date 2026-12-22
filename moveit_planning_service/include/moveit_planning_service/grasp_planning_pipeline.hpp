@@ -28,7 +28,9 @@ class GraspPlanningPipeline {
   explicit GraspPlanningPipeline(
       rclcpp::Node::SharedPtr node,
       PlanningSceneClient::SharedPtr planning_scene_client,
-      moveit::core::RobotModelConstPtr robot_model = nullptr);
+      moveit::core::RobotModelConstPtr robot_model = nullptr,
+      std::shared_ptr<robot_model_loader::RobotModelLoader> robot_model_loader =
+          nullptr);
 
   /**
    * @brief Returns the cached robot model, loading it if not yet initialized.

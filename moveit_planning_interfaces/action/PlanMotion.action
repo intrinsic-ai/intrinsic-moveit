@@ -1,0 +1,68 @@
+# Copyright 2026 Intrinsic Innovation LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+uint8 TARGET_TYPE_JOINT = 0
+uint8 TARGET_TYPE_CARTESIAN_POSE = 1
+uint8 TARGET_TYPE_RELATIVE_CARTESIAN_POSE = 2
+
+uint8 MOTION_TYPE_ANY = 0
+uint8 MOTION_TYPE_LINEAR = 1
+uint8 MOTION_TYPE_JOINT = 2
+
+# --- Goal ---
+# Intrinsic ObjectWorld ID to query (defaults to "world" when empty).
+string world_id
+# Intrinsic ObjectWorld robot object name (defaults to "ur_module").
+string robot_object_name
+# MoveIt SRDF planning group name (defaults to "ur_manipulator").
+string group_name
+# MoveIt link name controlled by target_pose (defaults to "hande_tcp" when
+# empty; moveit_plan_motion_skill sets "flange" whenever tool_frame_offset is
+# computed from ObjectWorld moving_frame).
+string tool_frame
+# Rigid offset tool_frame_T_moving_frame. Defaults to identity (zero position,
+# unit quaternion) when unset or when orientation norm is zero.
+geometry_msgs/Pose tool_frame_offset
+# Optional start joint positions in canonical ICON joint order.
+# When empty, read from ObjectWorld (connected) or /get_planning_scene (mock).
+float64[] start_joint_positions
+
+uint8 target_type
+float64[] goal_joint_positions
+geometry_msgs/PoseStamped target_pose
+geometry_msgs/Pose relative_pose
+string relative_reference_frame
+
+uint8 motion_type
+bool disable_collision_checking
+moveit_planning_interfaces/CollisionExclusionPair[] excluded_collision_pairs
+float64 timeout_sec
+string planning_pipeline
+string planner_id
+int32 num_planning_attempts
+float64 goal_joint_tolerance
+float64 goal_position_tolerance_m
+float64 goal_orientation_tolerance_rad
+float64 cartesian_step_m
+---
+# --- Result ---
+string[] joint_names
+moveit_planning_interfaces/JointWaypoint[] waypoints
+float64 planning_time_sec
+moveit_msgs/MoveItErrorCodes error_code
+string error_message
+---
+# --- Feedback ---
+string stage
+float64 elapsed_sec

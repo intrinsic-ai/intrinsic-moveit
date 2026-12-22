@@ -27,9 +27,12 @@ find_package(sensor_msgs REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
 
 rosidl_generate_interfaces(${PROJECT_NAME}
+  "msg/CollisionExclusionPair.msg"
   "msg/GraspCandidate.msg"
+  "msg/JointWaypoint.msg"
   "msg/RankedGrasp.msg"
   "action/PlanGrasps.action"
+  "action/PlanMotion.action"
   DEPENDENCIES geometry_msgs moveit_msgs sensor_msgs
 )
 
