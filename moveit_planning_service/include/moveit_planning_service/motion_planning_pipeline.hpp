@@ -33,6 +33,7 @@
 #include <pluginlib/class_loader.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <string>
+#include <trajectory_msgs/msg/joint_trajectory.hpp>
 #include <unordered_map>
 #include <vector>
 
@@ -68,6 +69,11 @@ struct CollisionAliasNames {
 };
 
 using StageFeedbackCallback = std::function<void(const std::string& stage)>;
+
+struct WorldJointPositionLimits {
+  std::vector<double> min_positions;
+  std::vector<double> max_positions;
+};
 
 class MotionPlanningPipeline {
  public:
@@ -160,14 +166,47 @@ class MotionPlanningPipeline {
           {});
 
   /**
-   * @brief Extracts geometric waypoints in canonical joint order and drops
-   * consecutive duplicates within epsilon_rad (L-infinity norm).
+   * @brief Extracts geometric waypoints in canonical joint order into a
+   * JointTrajectory (timing and dynamics fields are left empty and unused) and
+   * drops consecutive duplicates within epsilon_rad (L-infinity norm).
    */
   static absl::Status ExtractCanonicalGeometricWaypoints(
       const robot_trajectory::RobotTrajectory& trajectory,
       const std::vector<std::string>& canonical_joint_names,
-      std::vector<moveit_planning_interfaces::msg::JointWaypoint>& waypoints,
+      trajectory_msgs::msg::JointTrajectory& out_trajectory,
       double epsilon_rad = 1e-6);
+
+  /**
+   * @brief Validates every waypoint in trajectory against ObjectWorld
+   * application joint position limits. Returns OK when limits are empty or all
+   * waypoints lie within bounds.
+   */
+  static absl::Status ValidateTrajectoryJointLimits(
+      const trajectory_msgs::msg::JointTrajectory& trajectory,
+      const WorldJointPositionLimits& limits);
+
+  /**
+   * @brief Validates scene's current start state against ObjectWorld
+   * application joint position limits. Clamps boundary sensor noise within
+   * clamp_tolerance_rad onto [min, max] and returns InvalidArgumentError on
+   * larger violations.
+   */
+  static absl::Status ValidateAndClampStartJointLimits(
+      planning_scene::PlanningScene& scene,
+      const std::vector<std::string>& canonical_joint_names,
+      const WorldJointPositionLimits& limits,
+      double clamp_tolerance_rad = 1e-4);
+
+  /**
+   * @brief Appends joint path constraints for any canonical joint whose
+   * ObjectWorld application bounds are strictly tighter than the RobotModel's
+   * static limits.
+   */
+  static void PopulateWorldJointPathConstraints(
+      const moveit::core::RobotModelConstPtr& robot_model,
+      const std::vector<std::string>& canonical_joint_names,
+      const WorldJointPositionLimits& limits,
+      planning_interface::MotionPlanRequest& req);
 
   /**
    * @brief Computes base_link_T_root from ObjectWorld root_T_robot_base and the
@@ -191,6 +230,7 @@ class MotionPlanningPipeline {
     planning_scene::PlanningScenePtr scene;
     Eigen::Isometry3d base_link_t_root = Eigen::Isometry3d::Identity();
     std::vector<double> world_start_joints;
+    WorldJointPositionLimits world_joint_limits;
     // Maps ObjectWorld object IDs -> short_name and entity IDs -> scene IDs.
     std::unordered_map<std::string, std::string> id_to_scene_names;
   };
@@ -252,6 +292,7 @@ class MotionPlanningPipeline {
     Eigen::Isometry3d link_offset = Eigen::Isometry3d::Identity();
     Eigen::Isometry3d base_link_t_moving_target = Eigen::Isometry3d::Identity();
     bool has_cartesian_target = false;
+    WorldJointPositionLimits world_joint_limits;
     planning_interface::MotionPlanRequest req;
   };
 
@@ -277,6 +318,12 @@ class MotionPlanningPipeline {
   absl::StatusOr<robot_trajectory::RobotTrajectoryPtr> ExecuteLinearMotionPlan(
       const PlanMotionAction::Goal& goal, PreparedPlanContext& ctx,
       const std::atomic<bool>& cancel_requested, int32_t& out_moveit_code);
+
+  absl::Status ValidatePilzTrajectory(
+      const PreparedPlanContext& ctx,
+      const robot_trajectory::RobotTrajectory& trajectory,
+      const std::atomic<bool>& cancel_requested,
+      int32_t& out_moveit_code) const;
 
   absl::StatusOr<robot_trajectory::RobotTrajectoryPtr> ExecuteFreeMotionPlan(
       const PlanMotionAction::Goal& goal, PreparedPlanContext& ctx,

@@ -550,19 +550,35 @@ absl::Status MoveItErrorCodeToStatus(int32_t moveit_error_code,
 
 absl::StatusOr<std::unique_ptr<MoveItPlanMotionResult>> BuildSkillResult(
     const PlanMotionAction::Result& action_result) {
-  if (action_result.waypoints.empty()) {
+  const auto& traj = action_result.trajectory;
+  if (traj.joint_names.empty()) {
+    return MakeSkillError(kPlanningErrorCode, absl::StatusCode::kInternal,
+                          "Generic Motion Planning Error",
+                          "MoveIt returned empty joint_names.");
+  }
+  if (traj.points.empty()) {
     return MakeSkillError(kPlanningErrorCode, absl::StatusCode::kInternal,
                           "Generic Motion Planning Error",
                           "MoveIt returned an empty waypoint sequence.");
   }
+  const std::size_t dof = traj.joint_names.size();
   auto out = std::make_unique<MoveItPlanMotionResult>();
   out->set_planning_time_sec(action_result.planning_time_sec);
-  for (const auto& name : action_result.joint_names) {
+  for (const auto& name : traj.joint_names) {
     out->add_joint_names(name);
   }
-  for (const auto& wp : action_result.waypoints) {
+  // Only positions are copied; JointTrajectory timing fields are not used.
+  for (std::size_t i = 0; i < traj.points.size(); ++i) {
+    const auto& pt = traj.points[i];
+    if (pt.positions.size() != dof) {
+      return MakeSkillError(
+          kPlanningErrorCode, absl::StatusCode::kInternal,
+          "Generic Motion Planning Error",
+          absl::StrCat("MoveIt waypoint ", i, " has ", pt.positions.size(),
+                       " positions, expected ", dof, " (joint_names size)."));
+    }
     auto* joint_vec = out->mutable_path()->add_waypoints();
-    for (double pos : wp.positions) {
+    for (double pos : pt.positions) {
       joint_vec->add_joints(pos);
     }
   }

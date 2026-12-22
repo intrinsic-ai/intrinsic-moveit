@@ -72,4 +72,30 @@ limitations under the License.
     <child link="orbbec_camera_link"/>
   </joint>
 
+  <!--
+    Wrist camera mount collision geometry matching intrinsic-omts
+    models/camera_mount/camera_mount.sdf and configs/omts/camera_mount.updates.pbtxt
+    (180 deg Z yaw on ur_module/flange).
+  -->
+  <link name="camera_mount_link">
+    <collision name="cylinder_collision">
+      <origin xyz="0 0 0.032" rpy="0 0 0"/>
+      <geometry>
+        <cylinder radius="0.06" length="0.064"/>
+      </geometry>
+    </collision>
+    <collision name="box_collision">
+      <origin xyz="0 -0.09 0.04" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.12 0.06 0.10"/>
+      </geometry>
+    </collision>
+  </link>
+
+  <joint name="flange_to_camera_mount" type="fixed">
+    <origin xyz="0 0 0" rpy="0 0 3.141592653589793"/>
+    <parent link="flange"/>
+    <child link="camera_mount_link"/>
+  </joint>
+
 </robot>

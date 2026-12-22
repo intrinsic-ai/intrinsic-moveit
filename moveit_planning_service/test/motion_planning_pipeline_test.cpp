@@ -32,6 +32,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <memory>
 #include <moveit/collision_detection/allvalid/collision_detector_allocator_allvalid.hpp>
 #include <moveit/kinematics_base/kinematics_base.hpp>
@@ -50,6 +51,8 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <trajectory_msgs/msg/joint_trajectory.hpp>
+#include <trajectory_msgs/msg/joint_trajectory_point.hpp>
 #include <vector>
 
 #include "intrinsic/math/proto_conversion.h"
@@ -60,6 +63,11 @@ namespace moveit_planning_service {
 namespace {
 
 using MoveItErrorCodes = moveit_msgs::msg::MoveItErrorCodes;
+using JointTrajectory = trajectory_msgs::msg::JointTrajectory;
+using JointTrajectoryPoint = trajectory_msgs::msg::JointTrajectoryPoint;
+using RobotState = moveit::core::RobotState;
+using JointModelGroup = moveit::core::JointModelGroup;
+using ObjectWorldService = intrinsic_proto::world::ObjectWorldService;
 
 // Real OMTS model loader using xacro (loadTestingRobotModel cannot parse
 // xacro).
@@ -281,14 +289,24 @@ TEST(MotionPlanningPipelineTest,
       arm_jmg, std::vector<double>{0.4, -1.2, 1.0, -1.1, 1.5, 0.5});
   traj.addSuffixWayPoint(s2, 0.2);
 
-  std::vector<moveit_planning_interfaces::msg::JointWaypoint> waypoints;
+  JointTrajectory out_traj;
+  out_traj.joint_names = {"stale_joint"};
+  JointTrajectoryPoint stale_pt;
+  stale_pt.positions = {9.9};
+  out_traj.points.push_back(stale_pt);
   ASSERT_TRUE(MotionPlanningPipeline::ExtractCanonicalGeometricWaypoints(
-                  traj, canonical, waypoints)
+                  traj, canonical, out_traj)
                   .ok());
-  ASSERT_EQ(waypoints.size(), 2u);
-  EXPECT_NEAR(waypoints[0].positions[0], 0.1, 1e-9);
-  EXPECT_NEAR(waypoints[1].positions[0], 0.4, 1e-9);
-  EXPECT_NEAR(waypoints[1].positions[5], 0.5, 1e-9);
+  EXPECT_EQ(out_traj.joint_names, canonical);
+  ASSERT_EQ(out_traj.points.size(), 2u);
+  EXPECT_TRUE(out_traj.points[0].velocities.empty());
+  EXPECT_TRUE(out_traj.points[0].accelerations.empty());
+  EXPECT_TRUE(out_traj.points[0].effort.empty());
+  EXPECT_EQ(out_traj.points[0].time_from_start.sec, 0);
+  EXPECT_EQ(out_traj.points[0].time_from_start.nanosec, 0u);
+  EXPECT_NEAR(out_traj.points[0].positions[0], 0.1, 1e-9);
+  EXPECT_NEAR(out_traj.points[1].positions[0], 0.4, 1e-9);
+  EXPECT_NEAR(out_traj.points[1].positions[5], 0.5, 1e-9);
 }
 
 TEST(MotionPlanningPipelineTest, RejectsPreCanceledGoalImmediately) {
@@ -315,7 +333,7 @@ TEST(MotionPlanningPipelineTest, RejectsPreCanceledGoalImmediately) {
   std::atomic<bool> cancel_requested{true};
   pipeline.PlanMotion(goal, result, cancel_requested);
   EXPECT_EQ(result.error_code.val, MoveItErrorCodes::PREEMPTED);
-  EXPECT_TRUE(result.waypoints.empty());
+  EXPECT_TRUE(result.trajectory.points.empty());
 }
 
 TEST(MotionPlanningPipelineTest, DisableCollisionCheckingUsesAllValidDetector) {
@@ -534,14 +552,25 @@ TEST(MotionPlanningPipelineTest,
   s2.setJointGroupPositions(arm_jmg, std::vector<double>{0.5 + 5e-7, -0.2});
   traj.addSuffixWayPoint(s2, 0.2);
 
-  std::vector<moveit_planning_interfaces::msg::JointWaypoint> waypoints;
+  JointTrajectory out_traj;
   ASSERT_TRUE(MotionPlanningPipeline::ExtractCanonicalGeometricWaypoints(
-                  traj, canonical, waypoints, /*epsilon_rad=*/1e-6)
+                  traj, canonical, out_traj, /*epsilon_rad=*/1e-6)
                   .ok());
-  ASSERT_EQ(waypoints.size(), 2u);
-  EXPECT_NEAR(waypoints[0].positions[0], 0.0, 1e-12);
-  EXPECT_NEAR(waypoints[1].positions[0], 0.5 + 5e-7, 1e-12);
-  EXPECT_NEAR(waypoints[1].positions[1], -0.2, 1e-12);
+  ASSERT_EQ(out_traj.points.size(), 2u);
+  EXPECT_NEAR(out_traj.points[0].positions[0], 0.0, 1e-12);
+  EXPECT_NEAR(out_traj.points[1].positions[0], 0.5 + 5e-7, 1e-12);
+  EXPECT_NEAR(out_traj.points[1].positions[1], -0.2, 1e-12);
+
+  JointTrajectory empty_canonical_out;
+  empty_canonical_out.joint_names = {"stale_joint"};
+  JointTrajectoryPoint stale_pt;
+  stale_pt.positions = {1.0};
+  empty_canonical_out.points.push_back(stale_pt);
+  EXPECT_FALSE(MotionPlanningPipeline::ExtractCanonicalGeometricWaypoints(
+                   traj, {}, empty_canonical_out)
+                   .ok());
+  EXPECT_TRUE(empty_canonical_out.joint_names.empty());
+  EXPECT_TRUE(empty_canonical_out.points.empty());
 }
 
 TEST(MotionPlanningPipelineTest,
@@ -661,7 +690,9 @@ intrinsic_proto::world::Object MakeRootObjectProto() {
 }
 
 intrinsic_proto::world::Object MakeRobotObjectProto(
-    const std::string& name, const std::vector<double>& joints) {
+    const std::string& name, const std::vector<double>& joints,
+    const std::vector<double>& app_min = {},
+    const std::vector<double>& app_max = {}) {
   intrinsic_proto::world::Object robot;
   robot.set_id("robot-id");
   robot.set_name(name);
@@ -672,14 +703,16 @@ intrinsic_proto::world::Object MakeRobotObjectProto(
       ->mutable_orientation()
       ->set_w(1.0);
   auto* ko = robot.mutable_kinematic_object_component();
-  for (double q : joints) {
-    ko->add_joint_positions(q);
+  for (std::size_t i = 0; i < joints.size(); ++i) {
+    ko->add_joint_positions(joints[i]);
     auto* sys_lim = ko->mutable_joint_system_limits();
     sys_lim->mutable_min_position()->add_values(-3.14);
     sys_lim->mutable_max_position()->add_values(3.14);
     auto* app_lim = ko->mutable_joint_application_limits();
-    app_lim->mutable_min_position()->add_values(-3.14);
-    app_lim->mutable_max_position()->add_values(3.14);
+    app_lim->mutable_min_position()->add_values(i < app_min.size() ? app_min[i]
+                                                                   : -3.14);
+    app_lim->mutable_max_position()->add_values(i < app_max.size() ? app_max[i]
+                                                                   : 3.14);
   }
   return robot;
 }
@@ -977,12 +1010,12 @@ TEST(MotionPlanningPipelineTest,
   ASSERT_NE(robot_model, nullptr);
   auto* arm_jmg = robot_model->getJointModelGroup("arm");
   ASSERT_NE(arm_jmg, nullptr);
-  arm_jmg->setSolverAllocators([](const moveit::core::JointModelGroup* jmg)
-                                   -> kinematics::KinematicsBasePtr {
-    auto solver = std::make_shared<AnalyticalCartesian4DofSolver>();
-    solver->Configure(jmg->getParentModel());
-    return solver;
-  });
+  arm_jmg->setSolverAllocators(
+      [](const JointModelGroup* jmg) -> kinematics::KinematicsBasePtr {
+        auto solver = std::make_shared<AnalyticalCartesian4DofSolver>();
+        solver->Configure(jmg->getParentModel());
+        return solver;
+      });
 
   // Non-identity root_t_robot: translation (1, 2, 0) + 180 deg Z yaw.
   // With publish_robot_base_tf=false, base_link_t_root = root_t_robot^-1,
@@ -1072,12 +1105,12 @@ TEST(MotionPlanningPipelineTest,
     pipeline.PlanMotion(goal, result, cancel);
     EXPECT_EQ(result.error_code.val, MoveItErrorCodes::SUCCESS)
         << "frame_id=" << frame_id << " msg=" << result.error_message;
-    ASSERT_FALSE(result.waypoints.empty());
-    ASSERT_EQ(result.waypoints.back().positions.size(), 4u);
-    EXPECT_NEAR(result.waypoints.back().positions[0], 0.54, 1e-4)
+    ASSERT_FALSE(result.trajectory.points.empty());
+    ASSERT_EQ(result.trajectory.points.back().positions.size(), 4u);
+    EXPECT_NEAR(result.trajectory.points.back().positions[0], 0.54, 1e-4)
         << "frame_id=" << frame_id;
-    EXPECT_NEAR(result.waypoints.back().positions[1], 0.0, 1e-4);
-    EXPECT_NEAR(result.waypoints.back().positions[2], 0.0, 1e-4);
+    EXPECT_NEAR(result.trajectory.points.back().positions[1], 0.0, 1e-4);
+    EXPECT_NEAR(result.trajectory.points.back().positions[2], 0.0, 1e-4);
   }
 
   {
@@ -1100,10 +1133,10 @@ TEST(MotionPlanningPipelineTest,
     pipeline.PlanMotion(goal, result, cancel);
     EXPECT_EQ(result.error_code.val, MoveItErrorCodes::SUCCESS)
         << "msg=" << result.error_message;
-    ASSERT_FALSE(result.waypoints.empty());
-    ASSERT_EQ(result.waypoints.back().positions.size(), 4u);
-    EXPECT_NEAR(result.waypoints.back().positions[0], 0.56, 1e-4);
-    EXPECT_NEAR(result.waypoints.back().positions[1], 0.0, 1e-4);
+    ASSERT_FALSE(result.trajectory.points.empty());
+    ASSERT_EQ(result.trajectory.points.back().positions.size(), 4u);
+    EXPECT_NEAR(result.trajectory.points.back().positions[0], 0.56, 1e-4);
+    EXPECT_NEAR(result.trajectory.points.back().positions[1], 0.0, 1e-4);
   }
 
   // 3. TARGET_TYPE_RELATIVE_CARTESIAN_POSE shifts -0.05 in base_link.x for
@@ -1130,15 +1163,435 @@ TEST(MotionPlanningPipelineTest,
     pipeline.PlanMotion(goal, result, cancel);
     EXPECT_EQ(result.error_code.val, MoveItErrorCodes::SUCCESS)
         << "ref_frame=" << ref_frame << " msg=" << result.error_message;
-    ASSERT_FALSE(result.waypoints.empty());
-    ASSERT_EQ(result.waypoints.back().positions.size(), 4u);
-    EXPECT_NEAR(result.waypoints.back().positions[0], expected_x, 1e-4)
+    ASSERT_FALSE(result.trajectory.points.empty());
+    ASSERT_EQ(result.trajectory.points.back().positions.size(), 4u);
+    EXPECT_NEAR(result.trajectory.points.back().positions[0], expected_x, 1e-4)
         << "ref_frame=" << ref_frame;
-    EXPECT_NEAR(result.waypoints.back().positions[1], 0.0, 1e-4);
-    EXPECT_NEAR(result.waypoints.back().positions[2], 0.0, 1e-4);
+    EXPECT_NEAR(result.trajectory.points.back().positions[1], 0.0, 1e-4);
+    EXPECT_NEAR(result.trajectory.points.back().positions[2], 0.0, 1e-4);
   }
 
   server->Shutdown();
+}
+
+TEST(MotionPlanningPipelineTest,
+     OmtsModelDetectsForearmCameraMountCollisionAndAllowsOperatingPoses) {
+  const auto robot_model = LoadOmtsRobotModel();
+  ASSERT_NE(robot_model, nullptr);
+  ASSERT_TRUE(robot_model->hasLinkModel("camera_mount_link"));
+  const auto* arm_jmg = robot_model->getJointModelGroup("ur_manipulator");
+  ASSERT_NE(arm_jmg, nullptr);
+
+  planning_scene::PlanningScene scene(robot_model);
+  const std::vector<std::string> canonical = {
+      "shoulder_pan_joint", "shoulder_lift_joint", "elbow_joint",
+      "wrist_1_joint",      "wrist_2_joint",       "wrist_3_joint",
+  };
+  const auto set_canonical = [&](RobotState& state,
+                                 const std::vector<double>& q) {
+    state.setToDefaultValues();
+    for (std::size_t i = 0; i < canonical.size(); ++i) {
+      state.setJointPositions(canonical[i], &q[i]);
+    }
+    state.update();
+  };
+
+  RobotState state(robot_model);
+  // Home, ready, and OMTS initial operating poses must stay collision-free.
+  for (const std::vector<double>& safe_q : std::vector<std::vector<double>>{
+           {0.0, -1.5708, -1.5708, -1.5708, 1.5708, 0.0},
+           {-0.1597, -1.3542, -1.6648, -1.6933, 1.571, 1.411},
+           {1.543918, -2.356140, 1.667639, -0.587754, -1.437866, -2.425851},
+       }) {
+    set_canonical(state, safe_q);
+    EXPECT_TRUE(scene.isStateValid(state, "ur_manipulator"));
+  }
+
+  // Exact live failure configuration where forearm_link hit camera_mount.
+  set_canonical(state,
+                {2.12839, -1.61604, 0.837161, 0.531981, -1.10172, -1.41698});
+  EXPECT_FALSE(scene.isStateValid(state, "ur_manipulator"));
+  collision_detection::CollisionResult::ContactMap contacts;
+  scene.getCollidingPairs(contacts, state, "ur_manipulator");
+  bool found_forearm_mount = false;
+  for (const auto& [pair, _] : contacts) {
+    if ((pair.first == "forearm_link" && pair.second == "camera_mount_link") ||
+        (pair.first == "camera_mount_link" && pair.second == "forearm_link")) {
+      found_forearm_mount = true;
+    }
+  }
+  EXPECT_TRUE(found_forearm_mount);
+
+  const CollisionAliasNames aliases{"ur_module", "ur_manipulator", "hand"};
+  const auto expanded = MotionPlanningPipeline::ExpandCollisionEntryNames(
+      "camera_mount", robot_model, scene, aliases);
+  EXPECT_NE(std::find(expanded.begin(), expanded.end(), "camera_mount_link"),
+            expanded.end());
+}
+
+TEST(MotionPlanningPipelineTest,
+     ValidateTrajectoryJointLimitsEnforcesObjectWorldBounds) {
+  JointTrajectory traj;
+  traj.joint_names = {"shoulder_pan_joint", "wrist_3_joint"};
+  JointTrajectoryPoint p0;
+  p0.positions = {0.0, 0.0};
+  JointTrajectoryPoint p1;
+  p1.positions = {1.0, -3.660};
+  traj.points = {p0, p1};
+
+  // Empty limits are a no-op.
+  EXPECT_TRUE(
+      MotionPlanningPipeline::ValidateTrajectoryJointLimits(traj, {}).ok());
+
+  // Unbounded joint 0 (-inf, +inf) with bounded wrist_3_joint passes when in
+  // range.
+  const double inf = std::numeric_limits<double>::infinity();
+  EXPECT_TRUE(MotionPlanningPipeline::ValidateTrajectoryJointLimits(
+                  traj, {{-inf, -3.6651914}, {inf, 3.8397244}})
+                  .ok());
+
+  const WorldJointPositionLimits omts_pair{{-6.22, -3.6651914},
+                                           {6.22, 3.8397244}};
+
+  // Exact boundary equality passes.
+  JointTrajectory boundary_traj = traj;
+  boundary_traj.points[0].positions = {-6.22, -3.6651914};
+  boundary_traj.points[1].positions = {6.22, 3.8397244};
+  EXPECT_TRUE(MotionPlanningPipeline::ValidateTrajectoryJointLimits(
+                  boundary_traj, omts_pair)
+                  .ok());
+
+  // Lower-bound violation (matches live -3.676752 < -3.6651914 failure).
+  JointTrajectory low_traj = traj;
+  low_traj.points[1].positions[1] = -3.676752;
+  const absl::Status low_status =
+      MotionPlanningPipeline::ValidateTrajectoryJointLimits(low_traj,
+                                                            omts_pair);
+  EXPECT_EQ(low_status.code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_NE(low_status.message().find("wrist_3_joint"),
+            absl::string_view::npos);
+
+  // Upper-bound violation.
+  JointTrajectory high_traj = traj;
+  high_traj.points[1].positions[1] = 3.85;
+  EXPECT_EQ(MotionPlanningPipeline::ValidateTrajectoryJointLimits(high_traj,
+                                                                  omts_pair)
+                .code(),
+            absl::StatusCode::kInvalidArgument);
+
+  // Non-finite position and malformed waypoint length fail.
+  JointTrajectory nan_traj = traj;
+  nan_traj.points[1].positions[0] = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_EQ(
+      MotionPlanningPipeline::ValidateTrajectoryJointLimits(nan_traj, omts_pair)
+          .code(),
+      absl::StatusCode::kInvalidArgument);
+
+  JointTrajectory short_wp_traj = traj;
+  short_wp_traj.points[1].positions = {0.0};
+  EXPECT_EQ(MotionPlanningPipeline::ValidateTrajectoryJointLimits(short_wp_traj,
+                                                                  omts_pair)
+                .code(),
+            absl::StatusCode::kInvalidArgument);
+
+  // Size mismatch (including one-sided min-only vector).
+  EXPECT_EQ(MotionPlanningPipeline::ValidateTrajectoryJointLimits(
+                traj, {{-1.0}, {1.0}})
+                .code(),
+            absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(MotionPlanningPipeline::ValidateTrajectoryJointLimits(
+                traj, {{-6.22, -3.6651914}, {}})
+                .code(),
+            absl::StatusCode::kInvalidArgument);
+}
+
+TEST(MotionPlanningPipelineTest,
+     PopulateWorldJointPathConstraintsOnlyTightensStricterBounds) {
+  const auto robot_model = LoadOmtsRobotModel();
+  ASSERT_NE(robot_model, nullptr);
+  const std::vector<std::string> canonical = {
+      "shoulder_pan_joint", "shoulder_lift_joint", "elbow_joint",
+      "wrist_1_joint",      "wrist_2_joint",       "wrist_3_joint",
+  };
+
+  // Bounds wider than or equal to URDF limits produce no extra constraints.
+  planning_interface::MotionPlanRequest wide_req;
+  MotionPlanningPipeline::PopulateWorldJointPathConstraints(
+      robot_model, canonical,
+      {{-7.0, -5.0, -3.0, -7.0, -7.0, -7.0}, {7.0, 2.0, 3.0, 7.0, 7.0, 7.0}},
+      wide_req);
+  EXPECT_TRUE(wide_req.path_constraints.joint_constraints.empty());
+
+  // Tighter wrist_3_joint bounds produce a centered JointConstraint box.
+  planning_interface::MotionPlanRequest tight_req;
+  MotionPlanningPipeline::PopulateWorldJointPathConstraints(
+      robot_model, canonical,
+      {{-7.0, -5.0, -3.0, -7.0, -7.0, -2.2689280},
+       {7.0, 2.0, 3.0, 7.0, 7.0, 1.0471976}},
+      tight_req);
+  ASSERT_EQ(tight_req.path_constraints.joint_constraints.size(), 1u);
+  const auto& jc = tight_req.path_constraints.joint_constraints[0];
+  EXPECT_EQ(jc.joint_name, "wrist_3_joint");
+  EXPECT_NEAR(jc.position - jc.tolerance_below, -2.2689280, 1e-6);
+  EXPECT_NEAR(jc.position + jc.tolerance_above, 1.0471976, 1e-6);
+
+  // One-sided lower tightening clamps upper side to the URDF model upper bound.
+  planning_interface::MotionPlanRequest one_sided_req;
+  MotionPlanningPipeline::PopulateWorldJointPathConstraints(
+      robot_model, canonical,
+      {{-7.0, -5.0, -3.0, -7.0, -7.0, -2.2689280},
+       {7.0, 2.0, 3.0, 7.0, 7.0, 7.0}},
+      one_sided_req);
+  ASSERT_EQ(one_sided_req.path_constraints.joint_constraints.size(), 1u);
+  const auto& jc_lo = one_sided_req.path_constraints.joint_constraints[0];
+  EXPECT_EQ(jc_lo.joint_name, "wrist_3_joint");
+  EXPECT_NEAR(jc_lo.position - jc_lo.tolerance_below, -2.2689280, 1e-6);
+  EXPECT_NEAR(jc_lo.position + jc_lo.tolerance_above, 6.2831853, 1e-6);
+}
+
+TEST(MotionPlanningPipelineTest,
+     PlanMotionEnforcesObjectWorldJointApplicationLimitsEndToEnd) {
+  const auto robot_model = BuildCartesian4DofTestModel();
+  ASSERT_NE(robot_model, nullptr);
+  auto* arm_jmg = robot_model->getJointModelGroup("arm");
+  ASSERT_NE(arm_jmg, nullptr);
+  arm_jmg->setSolverAllocators(
+      [](const JointModelGroup* jmg) -> kinematics::KinematicsBasePtr {
+        auto solver = std::make_shared<AnalyticalCartesian4DofSolver>();
+        solver->Configure(jmg->getParentModel());
+        return solver;
+      });
+
+  FakeObjectWorldService fake_service;
+  fake_service.root_obj = MakeRootObjectProto();
+  // Restrict jx application max_position to 0.50 m (URDF allows [-2, 2] m).
+  fake_service.robot_obj =
+      MakeRobotObjectProto("synthetic_robot", {0.45, 0.0, 0.0, 0.0},
+                           {-1.0, -1.0, -1.0, -3.14}, {0.50, 1.0, 1.0, 3.14});
+  fake_service.objects = {fake_service.root_obj, fake_service.robot_obj};
+  fake_service.transforms["robot-id"] = intrinsic::Pose3d::Identity();
+
+  grpc::ServerBuilder builder;
+  builder.RegisterService(&fake_service);
+  auto server = builder.BuildAndStart();
+  ASSERT_NE(server, nullptr);
+  auto channel = server->InProcessChannel(grpc::ChannelArguments());
+  std::shared_ptr<MotionPlanningPipeline::ObjectWorldStub> stub =
+      ObjectWorldService::NewStub(channel);
+
+  auto node = std::make_shared<rclcpp::Node>("motion_pipeline_world_lim_test");
+  MotionPlanningPipelineConfig cfg;
+  cfg.use_mock_hardware = false;
+  cfg.publish_robot_base_tf = false;
+  cfg.default_group_name = "arm";
+  cfg.default_tool_frame = "link2";
+  cfg.default_robot_object_name = "synthetic_robot";
+  cfg.canonical_joint_names = {"jx", "jy", "jz", "jrz"};
+
+  MotionPlanningPipeline pipeline(node, /*planning_scene_client=*/nullptr,
+                                  /*scene_synchronizer=*/nullptr,
+                                  std::move(stub), cfg, robot_model);
+
+  // 1. Cartesian linear path crossing jx=0.54 > 0.50 fails with
+  // GOAL_STATE_INVALID and clears result.trajectory.
+  {
+    MotionPlanningPipeline::PlanMotionAction::Goal goal;
+    goal.group_name = "arm";
+    goal.tool_frame = "link2";
+    goal.motion_type =
+        MotionPlanningPipeline::PlanMotionAction::Goal::MOTION_TYPE_LINEAR;
+    goal.planning_pipeline = "cartesian";
+    goal.target_type = MotionPlanningPipeline::PlanMotionAction::Goal::
+        TARGET_TYPE_CARTESIAN_POSE;
+    goal.target_pose.header.frame_id = "base_link";
+    goal.target_pose.pose.position.x = 0.54;
+    goal.target_pose.pose.orientation.w = 1.0;
+
+    MotionPlanningPipeline::PlanMotionAction::Result result;
+    std::atomic<bool> cancel{false};
+    pipeline.PlanMotion(goal, result, cancel);
+    EXPECT_EQ(result.error_code.val, MoveItErrorCodes::GOAL_STATE_INVALID)
+        << "msg=" << result.error_message;
+    EXPECT_NE(result.error_message.find("ObjectWorld application limits"),
+              std::string::npos)
+        << "msg=" << result.error_message;
+    EXPECT_TRUE(result.trajectory.points.empty());
+  }
+
+  // 2. Joint target outside ObjectWorld limits fails immediately before
+  // planning with GOAL_STATE_INVALID.
+  {
+    MotionPlanningPipeline::PlanMotionAction::Goal goal;
+    goal.group_name = "arm";
+    goal.motion_type =
+        MotionPlanningPipeline::PlanMotionAction::Goal::MOTION_TYPE_ANY;
+    goal.target_type =
+        MotionPlanningPipeline::PlanMotionAction::Goal::TARGET_TYPE_JOINT;
+    goal.goal_joint_positions = {0.60, 0.0, 0.0, 0.0};
+
+    MotionPlanningPipeline::PlanMotionAction::Result result;
+    std::atomic<bool> cancel{false};
+    pipeline.PlanMotion(goal, result, cancel);
+    EXPECT_EQ(result.error_code.val, MoveItErrorCodes::GOAL_STATE_INVALID)
+        << "msg=" << result.error_message;
+    EXPECT_NE(result.error_message.find("ObjectWorld application limits"),
+              std::string::npos);
+  }
+
+  // 3. Start state slightly beyond ObjectWorld limit (within 1e-4 rad) is
+  // clamped cleanly; larger violation fails with START_STATE_INVALID.
+  {
+    fake_service.robot_obj =
+        MakeRobotObjectProto("synthetic_robot", {0.50005, 0.0, 0.0, 0.0},
+                             {-1.0, -1.0, -1.0, -3.14}, {0.50, 1.0, 1.0, 3.14});
+    fake_service.objects = {fake_service.root_obj, fake_service.robot_obj};
+    MotionPlanningPipeline::PlanMotionAction::Goal goal;
+    goal.group_name = "arm";
+    goal.tool_frame = "link2";
+    goal.motion_type =
+        MotionPlanningPipeline::PlanMotionAction::Goal::MOTION_TYPE_LINEAR;
+    goal.planning_pipeline = "cartesian";
+    goal.target_type = MotionPlanningPipeline::PlanMotionAction::Goal::
+        TARGET_TYPE_CARTESIAN_POSE;
+    goal.target_pose.header.frame_id = "base_link";
+    goal.target_pose.pose.position.x = 0.45;
+    goal.target_pose.pose.orientation.w = 1.0;
+
+    MotionPlanningPipeline::PlanMotionAction::Result result;
+    std::atomic<bool> cancel{false};
+    pipeline.PlanMotion(goal, result, cancel);
+    EXPECT_EQ(result.error_code.val, MoveItErrorCodes::SUCCESS)
+        << "msg=" << result.error_message;
+    ASSERT_FALSE(result.trajectory.points.empty());
+    EXPECT_LE(result.trajectory.points.front().positions[0], 0.50);
+  }
+  {
+    fake_service.robot_obj =
+        MakeRobotObjectProto("synthetic_robot", {0.52, 0.0, 0.0, 0.0},
+                             {-1.0, -1.0, -1.0, -3.14}, {0.50, 1.0, 1.0, 3.14});
+    fake_service.objects = {fake_service.root_obj, fake_service.robot_obj};
+    MotionPlanningPipeline::PlanMotionAction::Goal goal;
+    goal.group_name = "arm";
+    goal.motion_type =
+        MotionPlanningPipeline::PlanMotionAction::Goal::MOTION_TYPE_ANY;
+    goal.target_type =
+        MotionPlanningPipeline::PlanMotionAction::Goal::TARGET_TYPE_JOINT;
+    goal.goal_joint_positions = {0.45, 0.0, 0.0, 0.0};
+
+    MotionPlanningPipeline::PlanMotionAction::Result result;
+    std::atomic<bool> cancel{false};
+    pipeline.PlanMotion(goal, result, cancel);
+    EXPECT_EQ(result.error_code.val, MoveItErrorCodes::START_STATE_INVALID)
+        << "msg=" << result.error_message;
+    EXPECT_NE(result.error_message.find("ObjectWorld application limits"),
+              std::string::npos);
+  }
+
+  // 4. Unknown planning group returns INVALID_GROUP_NAME cleanly.
+  {
+    MotionPlanningPipeline::PlanMotionAction::Goal goal;
+    goal.group_name = "nonexistent_group";
+    goal.motion_type =
+        MotionPlanningPipeline::PlanMotionAction::Goal::MOTION_TYPE_ANY;
+    goal.target_type =
+        MotionPlanningPipeline::PlanMotionAction::Goal::TARGET_TYPE_JOINT;
+    goal.goal_joint_positions = {0.45, 0.0, 0.0, 0.0};
+
+    MotionPlanningPipeline::PlanMotionAction::Result result;
+    std::atomic<bool> cancel{false};
+    pipeline.PlanMotion(goal, result, cancel);
+    EXPECT_EQ(result.error_code.val, MoveItErrorCodes::INVALID_GROUP_NAME);
+  }
+
+  // 5. Inverted ObjectWorld limits (lo > hi) fail closed instead of disabling
+  // limit enforcement.
+  {
+    fake_service.robot_obj =
+        MakeRobotObjectProto("synthetic_robot", {0.45, 0.0, 0.0, 0.0},
+                             {1.0, -1.0, -1.0, -3.14}, {0.50, 1.0, 1.0, 3.14});
+    fake_service.objects = {fake_service.root_obj, fake_service.robot_obj};
+    MotionPlanningPipeline::PlanMotionAction::Goal goal;
+    goal.group_name = "arm";
+    goal.motion_type =
+        MotionPlanningPipeline::PlanMotionAction::Goal::MOTION_TYPE_ANY;
+    goal.target_type =
+        MotionPlanningPipeline::PlanMotionAction::Goal::TARGET_TYPE_JOINT;
+    goal.goal_joint_positions = {0.45, 0.0, 0.0, 0.0};
+
+    MotionPlanningPipeline::PlanMotionAction::Result result;
+    std::atomic<bool> cancel{false};
+    pipeline.PlanMotion(goal, result, cancel);
+    EXPECT_EQ(result.error_code.val, MoveItErrorCodes::FAILURE)
+        << "msg=" << result.error_message;
+    EXPECT_FALSE(result.error_message.empty());
+  }
+
+  server->Shutdown();
+}
+
+TEST(MotionPlanningPipelineTest,
+     ValidateAndClampStartJointLimitsHandlesBoundsNoiseAndInvalidInputs) {
+  const auto robot_model = BuildCartesian4DofTestModel();
+  ASSERT_NE(robot_model, nullptr);
+  const std::vector<std::string> joints = {"jx", "jy", "jz", "jrz"};
+  const WorldJointPositionLimits limits{{-1.0, -1.0, -1.0, -3.14},
+                                        {0.50, 1.0, 1.0, 3.14}};
+
+  planning_scene::PlanningScene scene(robot_model);
+  const auto set_joints = [&](const std::vector<double>& q) {
+    auto& state = scene.getCurrentStateNonConst();
+    state.setToDefaultValues();
+    for (std::size_t i = 0; i < joints.size(); ++i) {
+      state.setJointPositions(joints[i], &q[i]);
+    }
+    state.update();
+  };
+
+  // Lower-bound noise within 1e-4 rad clamps onto lo.
+  set_joints({-1.00005, 0.0, 0.0, 0.0});
+  EXPECT_TRUE(MotionPlanningPipeline::ValidateAndClampStartJointLimits(
+                  scene, joints, limits)
+                  .ok());
+  EXPECT_DOUBLE_EQ(scene.getCurrentState().getVariablePosition("jx"), -1.0);
+
+  // Lower-bound violation beyond tolerance is rejected.
+  set_joints({-1.02, 0.0, 0.0, 0.0});
+  EXPECT_EQ(MotionPlanningPipeline::ValidateAndClampStartJointLimits(
+                scene, joints, limits)
+                .code(),
+            absl::StatusCode::kInvalidArgument);
+
+  // Negative tolerance clamps to 0.0 so even 5e-5 rad beyond lo is rejected.
+  set_joints({-1.00005, 0.0, 0.0, 0.0});
+  EXPECT_EQ(MotionPlanningPipeline::ValidateAndClampStartJointLimits(
+                scene, joints, limits, -1.0)
+                .code(),
+            absl::StatusCode::kInvalidArgument);
+
+  // Non-finite joint value is rejected.
+  set_joints({std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0, 0.0});
+  EXPECT_EQ(MotionPlanningPipeline::ValidateAndClampStartJointLimits(
+                scene, joints, limits)
+                .code(),
+            absl::StatusCode::kInvalidArgument);
+
+  // Inverted bounds (lo > hi) and NaN bounds fail closed instead of calling
+  // std::clamp with invalid bounds.
+  set_joints({0.0, 0.0, 0.0, 0.0});
+  const WorldJointPositionLimits inverted{{0.50005, -1.0, -1.0, -3.14},
+                                          {0.50, 1.0, 1.0, 3.14}};
+  EXPECT_EQ(MotionPlanningPipeline::ValidateAndClampStartJointLimits(
+                scene, joints, inverted)
+                .code(),
+            absl::StatusCode::kInvalidArgument);
+
+  const WorldJointPositionLimits nan_bounds{
+      {std::numeric_limits<double>::quiet_NaN(), -1.0, -1.0, -3.14},
+      {0.50, 1.0, 1.0, 3.14}};
+  EXPECT_EQ(MotionPlanningPipeline::ValidateAndClampStartJointLimits(
+                scene, joints, nan_bounds)
+                .code(),
+            absl::StatusCode::kInvalidArgument);
 }
 
 }  // namespace

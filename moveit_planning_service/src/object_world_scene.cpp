@@ -15,14 +15,18 @@
 #include <eigen_stl_containers/eigen_stl_vector_container.h>
 #include <geometric_shapes/shapes.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <moveit/collision_detection/allvalid/collision_detector_allocator_allvalid.hpp>
 #include <moveit/collision_detection/collision_common.hpp>
 #include <moveit/robot_state/robot_state.hpp>
+#include <moveit_msgs/msg/joint_constraint.hpp>
 #include <moveit_msgs/msg/move_it_error_codes.hpp>
 #include <moveit_msgs/msg/planning_scene_components.hpp>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -48,6 +52,11 @@
 #include "moveit_planning_service/motion_planning_pipeline.hpp"
 
 namespace moveit_planning_service {
+
+using ::intrinsic::world::KinematicObject;
+using ::moveit::core::RobotModelConstPtr;
+using ::moveit::core::RobotState;
+using ::moveit_msgs::msg::JointConstraint;
 
 namespace {
 
@@ -275,10 +284,10 @@ bool IsDescendantOf(
   return false;
 }
 
-void AddGroupLinksToSet(const moveit::core::RobotModelConstPtr& robot_model,
+void AddGroupLinksToSet(const RobotModelConstPtr& robot_model,
                         const std::string& group,
                         std::unordered_set<std::string>& expanded) {
-  if (!robot_model) {
+  if (!robot_model || !robot_model->hasJointModelGroup(group)) {
     return;
   }
   if (const auto* jmg = robot_model->getJointModelGroup(group)) {
@@ -288,30 +297,35 @@ void AddGroupLinksToSet(const moveit::core::RobotModelConstPtr& robot_model,
   }
 }
 
-void ExpandModelCollisionEntries(
-    const std::string& name,
-    const moveit::core::RobotModelConstPtr& robot_model,
-    const CollisionAliasNames& aliases,
-    std::unordered_set<std::string>& expanded) {
+void AddPrefixedLinksToSet(const RobotModelConstPtr& robot_model,
+                           absl::string_view prefix,
+                           std::unordered_set<std::string>& expanded) {
+  for (const auto& link : robot_model->getLinkModelNames()) {
+    if (absl::StartsWith(link, prefix)) {
+      expanded.insert(link);
+    }
+  }
+}
+
+void ExpandModelCollisionEntries(const std::string& name,
+                                 const RobotModelConstPtr& robot_model,
+                                 const CollisionAliasNames& aliases,
+                                 std::unordered_set<std::string>& expanded) {
   if (!robot_model) {
     return;
   }
-  if (robot_model->getLinkModel(name) != nullptr) {
+  if (robot_model->hasLinkModel(name)) {
     expanded.insert(name);
   }
-  if (robot_model->getJointModelGroup(name) != nullptr) {
+  if (robot_model->hasJointModelGroup(name)) {
     AddGroupLinksToSet(robot_model, name, expanded);
   }
   if (name == "gripper") {
     AddGroupLinksToSet(robot_model, aliases.eef_group_name, expanded);
   } else if (name == aliases.robot_object_name) {
     AddGroupLinksToSet(robot_model, aliases.arm_group_name, expanded);
-  } else if (name == "orbbec_camera") {
-    for (const auto& link : robot_model->getLinkModelNames()) {
-      if (absl::StartsWith(link, "orbbec_camera")) {
-        expanded.insert(link);
-      }
-    }
+  } else if (name == "orbbec_camera" || name == "camera_mount") {
+    AddPrefixedLinksToSet(robot_model, name, expanded);
   }
 }
 
@@ -530,7 +544,203 @@ absl::Status PopulateWorldObjectsIntoScene(
   return absl::OkStatus();
 }
 
+absl::StatusOr<WorldJointPositionLimits> ExtractWorldApplicationLimits(
+    const KinematicObject& robot_ko, std::size_t expected_dof) {
+  const intrinsic::JointLimitsXd& app_limits =
+      robot_ko.JointApplicationLimits();
+  const std::size_t min_n =
+      static_cast<std::size_t>(app_limits.min_position.size());
+  const std::size_t max_n =
+      static_cast<std::size_t>(app_limits.max_position.size());
+  if (min_n == 0 && max_n == 0) {
+    return WorldJointPositionLimits{};
+  }
+  if (min_n != expected_dof || max_n != expected_dof) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "ObjectWorld joint_application_limits size mismatch (min=%zu, max=%zu, "
+        "expected=%zu).",
+        min_n, max_n, expected_dof));
+  }
+  std::vector<double> min_pos(expected_dof);
+  std::vector<double> max_pos(expected_dof);
+  for (std::size_t i = 0; i < expected_dof; ++i) {
+    const double lo = app_limits.min_position[i];
+    const double hi = app_limits.max_position[i];
+    if (std::isnan(lo) || std::isnan(hi) || lo > hi) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "ObjectWorld joint_application_limits invalid on joint %zu "
+          "[%.6f, %.6f].",
+          i, lo, hi));
+    }
+    min_pos[i] = lo;
+    max_pos[i] = hi;
+  }
+  return WorldJointPositionLimits{std::move(min_pos), std::move(max_pos)};
+}
+
+std::optional<JointConstraint> BuildTightenedJointConstraint(
+    const RobotModelConstPtr& robot_model, const std::string& joint_name,
+    double world_lo, double world_hi) {
+  if (!robot_model->hasJointModel(joint_name)) {
+    return std::nullopt;
+  }
+  const auto* jm = robot_model->getJointModel(joint_name);
+  if (jm == nullptr || jm->getVariableCount() != 1) {
+    return std::nullopt;
+  }
+  const auto& bounds = jm->getVariableBounds(joint_name);
+  const double model_lo = bounds.position_bounded_
+                              ? bounds.min_position_
+                              : -std::numeric_limits<double>::infinity();
+  const double model_hi = bounds.position_bounded_
+                              ? bounds.max_position_
+                              : std::numeric_limits<double>::infinity();
+  const double eff_lo = std::max(model_lo, world_lo);
+  const double eff_hi = std::min(model_hi, world_hi);
+  constexpr double kTightenEps = 1e-6;
+  const bool tightens = (world_lo > model_lo + kTightenEps) ||
+                        (world_hi < model_hi - kTightenEps);
+  if (!tightens || !std::isfinite(eff_lo) || !std::isfinite(eff_hi) ||
+      eff_lo > eff_hi) {
+    return std::nullopt;
+  }
+  JointConstraint jc;
+  jc.joint_name = joint_name;
+  jc.position = 0.5 * (eff_lo + eff_hi);
+  const double half_span = 0.5 * (eff_hi - eff_lo);
+  jc.tolerance_above = half_span;
+  jc.tolerance_below = half_span;
+  jc.weight = 1.0;
+  return jc;
+}
+
+absl::Status ValidateAndClampSingleStartJoint(
+    RobotState& state, std::size_t idx, const std::string& name,
+    const WorldJointPositionLimits& limits, double clamp_tolerance_rad,
+    bool& clamped) {
+  const RobotModelConstPtr& model = state.getRobotModel();
+  const auto* jm =
+      model->hasJointModel(name) ? model->getJointModel(name) : nullptr;
+  if (jm == nullptr || jm->getVariableCount() != 1) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Canonical joint '", name, "' missing or non-1-DOF in model."));
+  }
+  const int var_idx = jm->getFirstVariableIndex();
+  const double q = state.getVariablePosition(var_idx);
+  const double lo = limits.min_positions[idx];
+  const double hi = limits.max_positions[idx];
+  if (!(lo <= hi)) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "ObjectWorld joint_application_limits invalid on joint %zu (%s) "
+        "[%.6f, %.6f].",
+        idx, name, lo, hi));
+  }
+  if (!std::isfinite(q) || q < lo - clamp_tolerance_rad ||
+      q > hi + clamp_tolerance_rad) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "Start state joint %zu (%s) value %.6f rad is outside ObjectWorld "
+        "application limits [%.6f, %.6f] rad.",
+        idx, name, q, lo, hi));
+  }
+  if (q < lo || q > hi) {
+    state.setVariablePosition(var_idx, std::clamp(q, lo, hi));
+    clamped = true;
+  }
+  return absl::OkStatus();
+}
+
 }  // namespace
+
+absl::Status MotionPlanningPipeline::ValidateTrajectoryJointLimits(
+    const trajectory_msgs::msg::JointTrajectory& trajectory,
+    const WorldJointPositionLimits& limits) {
+  if (limits.min_positions.empty() && limits.max_positions.empty()) {
+    return absl::OkStatus();
+  }
+  const std::size_t dof = trajectory.joint_names.size();
+  if (limits.min_positions.size() != dof ||
+      limits.max_positions.size() != dof) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "World joint limits size mismatch (min=%zu, max=%zu, dof=%zu).",
+        limits.min_positions.size(), limits.max_positions.size(), dof));
+  }
+  for (std::size_t w = 0; w < trajectory.points.size(); ++w) {
+    const auto& pos = trajectory.points[w].positions;
+    if (pos.size() != dof) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "Waypoint %zu has %zu joints, expected %zu.", w, pos.size(), dof));
+    }
+    for (std::size_t j = 0; j < dof; ++j) {
+      if (!std::isfinite(pos[j]) || pos[j] < limits.min_positions[j] ||
+          pos[j] > limits.max_positions[j]) {
+        return absl::InvalidArgumentError(absl::StrFormat(
+            "Waypoint %zu joint %zu (%s) value %.6f rad is outside "
+            "ObjectWorld application limits [%.6f, %.6f] rad.",
+            w, j, trajectory.joint_names[j], pos[j], limits.min_positions[j],
+            limits.max_positions[j]));
+      }
+    }
+  }
+  return absl::OkStatus();
+}
+
+absl::Status MotionPlanningPipeline::ValidateAndClampStartJointLimits(
+    planning_scene::PlanningScene& scene,
+    const std::vector<std::string>& canonical_joint_names,
+    const WorldJointPositionLimits& limits, double clamp_tolerance_rad) {
+  if (limits.min_positions.empty() && limits.max_positions.empty()) {
+    return absl::OkStatus();
+  }
+  const std::size_t dof = canonical_joint_names.size();
+  if (limits.min_positions.size() != dof ||
+      limits.max_positions.size() != dof) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "World joint limits size mismatch (min=%zu, max=%zu, dof=%zu).",
+        limits.min_positions.size(), limits.max_positions.size(), dof));
+  }
+  const auto& model = scene.getRobotModel();
+  if (!model) {
+    return absl::FailedPreconditionError("PlanningScene has null RobotModel.");
+  }
+  const double effective_tolerance_rad =
+      (std::isfinite(clamp_tolerance_rad) && clamp_tolerance_rad >= 0.0)
+          ? clamp_tolerance_rad
+          : 0.0;
+  auto& state = scene.getCurrentStateNonConst();
+  bool clamped = false;
+  for (std::size_t i = 0; i < dof; ++i) {
+    const absl::Status status = ValidateAndClampSingleStartJoint(
+        state, i, canonical_joint_names[i], limits, effective_tolerance_rad,
+        clamped);
+    if (!status.ok()) {
+      return status;
+    }
+  }
+  if (clamped) {
+    state.update();
+  }
+  return absl::OkStatus();
+}
+
+void MotionPlanningPipeline::PopulateWorldJointPathConstraints(
+    const RobotModelConstPtr& robot_model,
+    const std::vector<std::string>& canonical_joint_names,
+    const WorldJointPositionLimits& limits,
+    planning_interface::MotionPlanRequest& req) {
+  if (!robot_model ||
+      limits.min_positions.size() != canonical_joint_names.size() ||
+      limits.max_positions.size() != canonical_joint_names.size()) {
+    return;
+  }
+  for (std::size_t i = 0; i < canonical_joint_names.size(); ++i) {
+    if (auto jc = BuildTightenedJointConstraint(
+            robot_model, canonical_joint_names[i], limits.min_positions[i],
+            limits.max_positions[i]);
+        jc.has_value()) {
+      req.path_constraints.joint_constraints.push_back(std::move(*jc));
+    }
+  }
+}
 
 Eigen::Isometry3d MotionPlanningPipeline::ComputeBaseLinkTRoot(
     const Eigen::Isometry3d& root_t_robot_base, bool publish_robot_base_tf) {
@@ -768,10 +978,17 @@ absl::Status MotionPlanningPipeline::PopulateSceneFromObjectWorld(
                                                   "world");
   out.scene->getTransformsNonConst().setTransform(out.base_link_t_root, "root");
 
-  // 2. Capture start joint positions and apply start state before attaching.
+  // 2. Capture start joint positions, application limits, and apply start
+  // state before attaching objects.
   const intrinsic::eigenmath::VectorXd world_q = robot_ko_or->JointPositions();
   out.world_start_joints.assign(world_q.data(),
                                 world_q.data() + world_q.size());
+  auto limits_or = ExtractWorldApplicationLimits(
+      *robot_ko_or, config_.canonical_joint_names.size());
+  if (!limits_or.ok()) {
+    return limits_or.status();
+  }
+  out.world_joint_limits = std::move(*limits_or);
   const auto& start_vec = goal.start_joint_positions.empty()
                               ? out.world_start_joints
                               : goal.start_joint_positions;
@@ -792,9 +1009,11 @@ absl::Status MotionPlanningPipeline::PopulateSceneFromObjectWorld(
   ctx.world_id = world_id;
   ctx.root_id = root_proto_or->id();
   ctx.flange_or = robot_ko_or->GetSingleIsoFlangeFrame();
-  if (const auto* eef_jmg =
-          robot_model->getJointModelGroup(config_.default_eef_group_name)) {
-    ctx.hand_touch_links = eef_jmg->getLinkModelNames();
+  if (robot_model->hasJointModelGroup(config_.default_eef_group_name)) {
+    if (const auto* eef_jmg =
+            robot_model->getJointModelGroup(config_.default_eef_group_name)) {
+      ctx.hand_touch_links = eef_jmg->getLinkModelNames();
+    }
   }
   ctx.hand_touch_links.push_back("flange");
   ctx.scene_synchronizer = scene_synchronizer_;

@@ -31,6 +31,7 @@
 #include <moveit_msgs/msg/move_it_error_codes.hpp>
 #include <string>
 #include <thread>
+#include <trajectory_msgs/msg/joint_trajectory_point.hpp>
 #include <utility>
 #include <vector>
 
@@ -39,6 +40,9 @@
 #include "absl/strings/string_view.h"
 
 namespace moveit_planning_service {
+
+using ::trajectory_msgs::msg::JointTrajectory;
+using ::trajectory_msgs::msg::JointTrajectoryPoint;
 
 namespace {
 
@@ -104,7 +108,9 @@ absl::StatusOr<std::vector<int>> ResolveCanonicalVariableIndices(
   std::vector<int> var_indices;
   var_indices.reserve(canonical_joint_names.size());
   for (const std::string& joint_name : canonical_joint_names) {
-    const auto* jm = model->getJointModel(joint_name);
+    const auto* jm = model->hasJointModel(joint_name)
+                         ? model->getJointModel(joint_name)
+                         : nullptr;
     if (jm == nullptr || jm->getVariableCount() != 1) {
       return absl::InvalidArgumentError(absl::StrCat(
           "Canonical joint '", joint_name, "' missing or non-1-DOF in model."));
@@ -319,11 +325,20 @@ struct PlanError {
   bool ok() const { return code == MoveItErrorCodes::SUCCESS; }
 };
 
-PlanError ValidateStartState(
-    const PlanMotionGoal& goal, const planning_scene::PlanningScene& scene,
+PlanError ValidateAndClampStartState(
+    const PlanMotionGoal& goal, planning_scene::PlanningScene& scene,
     const moveit::core::JointModelGroup* arm_jmg, const std::string& arm_group,
+    const std::vector<std::string>& canonical_joint_names,
+    const WorldJointPositionLimits& world_joint_limits,
     const std::function<std::string(const moveit::core::RobotState&)>&
         format_pairs) {
+  if (const absl::Status world_lim_status =
+          MotionPlanningPipeline::ValidateAndClampStartJointLimits(
+              scene, canonical_joint_names, world_joint_limits);
+      !world_lim_status.ok()) {
+    return {MoveItErrorCodes::START_STATE_INVALID,
+            std::string(world_lim_status.message())};
+  }
   const auto& start_state = scene.getCurrentState();
   if (!start_state.satisfiesBounds(arm_jmg)) {
     return {MoveItErrorCodes::START_STATE_INVALID,
@@ -590,9 +605,12 @@ moveit::core::RobotModelConstPtr MotionPlanningPipeline::GetRobotModel() {
 absl::Status MotionPlanningPipeline::ExtractCanonicalGeometricWaypoints(
     const robot_trajectory::RobotTrajectory& trajectory,
     const std::vector<std::string>& canonical_joint_names,
-    std::vector<moveit_planning_interfaces::msg::JointWaypoint>& waypoints,
-    double epsilon_rad) {
-  waypoints.clear();
+    trajectory_msgs::msg::JointTrajectory& out_trajectory, double epsilon_rad) {
+  out_trajectory = JointTrajectory();
+  if (canonical_joint_names.empty()) {
+    return absl::InvalidArgumentError(
+        "canonical_joint_names must not be empty.");
+  }
   const std::size_t count = trajectory.getWayPointCount();
   if (count == 0) {
     return absl::InternalError("Planned trajectory contains zero waypoints.");
@@ -604,22 +622,27 @@ absl::Status MotionPlanningPipeline::ExtractCanonicalGeometricWaypoints(
     return indices_or.status();
   }
   const std::vector<int>& var_indices = *indices_or;
+  const std::size_t dof = var_indices.size();
 
-  waypoints.reserve(count);
+  out_trajectory.joint_names = canonical_joint_names;
+  out_trajectory.points.reserve(count);
   for (std::size_t i = 0; i < count; ++i) {
     const moveit::core::RobotState& state = trajectory.getWayPoint(i);
-    moveit_planning_interfaces::msg::JointWaypoint wp;
-    wp.positions.resize(var_indices.size());
-    for (std::size_t j = 0; j < var_indices.size(); ++j) {
-      wp.positions[j] = state.getVariablePosition(var_indices[j]);
+    // Timing and dynamics fields (velocities, accelerations, effort,
+    // time_from_start) are intentionally left empty and not used.
+    JointTrajectoryPoint pt;
+    pt.positions.resize(dof);
+    for (std::size_t j = 0; j < dof; ++j) {
+      pt.positions[j] = state.getVariablePosition(var_indices[j]);
     }
-    if (waypoints.empty() ||
-        MaxJointPositionDiff(wp.positions, waypoints.back().positions) >
+    if (out_trajectory.points.empty() ||
+        MaxJointPositionDiff(pt.positions,
+                             out_trajectory.points.back().positions) >
             epsilon_rad) {
-      waypoints.push_back(std::move(wp));
+      out_trajectory.points.push_back(std::move(pt));
     } else if (i + 1 == count) {
       // Keep the exact final waypoint even if close to its predecessor.
-      waypoints.back() = std::move(wp);
+      out_trajectory.points.back() = std::move(pt);
     }
   }
   return absl::OkStatus();
@@ -915,7 +938,9 @@ absl::Status MotionPlanningPipeline::PopulateContextToolAndGoal(
     int32_t& out_moveit_code) {
   const std::string tool_link_name =
       goal.tool_frame.empty() ? config_.default_tool_frame : goal.tool_frame;
-  ctx.tool_link = ctx.robot_model->getLinkModel(tool_link_name);
+  ctx.tool_link = ctx.robot_model->hasLinkModel(tool_link_name)
+                      ? ctx.robot_model->getLinkModel(tool_link_name)
+                      : nullptr;
   if (goal.target_type != PlanMotionGoal::TARGET_TYPE_JOINT && !ctx.tool_link) {
     out_moveit_code = MoveItErrorCodes::INVALID_LINK_NAME;
     return absl::InvalidArgumentError(
@@ -938,6 +963,20 @@ absl::Status MotionPlanningPipeline::PopulateContextToolAndGoal(
     out_moveit_code = goal_err.code;
     return absl::InvalidArgumentError(goal_err.message);
   }
+  if (goal.target_type == PlanMotionGoal::TARGET_TYPE_JOINT &&
+      !ctx.world_joint_limits.min_positions.empty()) {
+    JointTrajectory goal_check;
+    goal_check.joint_names = config_.canonical_joint_names;
+    JointTrajectoryPoint goal_pt;
+    goal_pt.positions = goal.goal_joint_positions;
+    goal_check.points.push_back(std::move(goal_pt));
+    if (const absl::Status goal_lim_status =
+            ValidateTrajectoryJointLimits(goal_check, ctx.world_joint_limits);
+        !goal_lim_status.ok()) {
+      out_moveit_code = MoveItErrorCodes::GOAL_STATE_INVALID;
+      return goal_lim_status;
+    }
+  }
   return absl::OkStatus();
 }
 
@@ -958,7 +997,9 @@ MotionPlanningPipeline::PreparePlanContext(
 
   const std::string arm_group =
       goal.group_name.empty() ? config_.default_group_name : goal.group_name;
-  const auto* arm_jmg = robot_model->getJointModelGroup(arm_group);
+  const auto* arm_jmg = robot_model->hasJointModelGroup(arm_group)
+                            ? robot_model->getJointModelGroup(arm_group)
+                            : nullptr;
   if (!arm_jmg) {
     out_moveit_code = MoveItErrorCodes::INVALID_GROUP_NAME;
     return absl::InvalidArgumentError(
@@ -986,8 +1027,10 @@ MotionPlanningPipeline::PreparePlanContext(
   const auto format_pairs = [&](const moveit::core::RobotState& st) {
     return FormatCollidingPairs(*scene_or->scene, st, arm_group);
   };
-  if (const PlanError start_err = ValidateStartState(
-          goal, *scene_or->scene, arm_jmg, arm_group, format_pairs);
+  if (const PlanError start_err = ValidateAndClampStartState(
+          goal, *scene_or->scene, arm_jmg, arm_group,
+          config_.canonical_joint_names, scene_or->world_joint_limits,
+          format_pairs);
       !start_err.ok()) {
     out_moveit_code = start_err.code;
     return absl::FailedPreconditionError(start_err.message);
@@ -997,6 +1040,7 @@ MotionPlanningPipeline::PreparePlanContext(
   ctx.robot_model = robot_model;
   ctx.scene = std::move(scene_or->scene);
   ctx.arm_jmg = arm_jmg;
+  ctx.world_joint_limits = std::move(scene_or->world_joint_limits);
   const absl::Status goal_status = PopulateContextToolAndGoal(
       goal, arm_group, scene_or->base_link_t_root, ctx, out_moveit_code);
   if (!goal_status.ok()) {
@@ -1023,11 +1067,10 @@ MotionPlanningPipeline::TryPlanWithPilzLin(
   if (!traj_or.ok()) {
     return traj_or.status();
   }
-  const absl::Status dense_status = ValidateTrajectoryDenseCollisions(
-      *ctx.scene, *(*traj_or), ctx.arm_jmg, kPilzDenseValidationStepRad,
-      cancel_requested, out_moveit_code);
-  if (!dense_status.ok()) {
-    return dense_status;
+  const absl::Status pilz_status = ValidatePilzTrajectory(
+      ctx, *(*traj_or), cancel_requested, out_moveit_code);
+  if (!pilz_status.ok()) {
+    return pilz_status;
   }
   return std::move(*traj_or);
 }
@@ -1066,6 +1109,36 @@ MotionPlanningPipeline::ExecuteLinearMotionPlan(
                              out_moveit_code);
 }
 
+absl::Status MotionPlanningPipeline::ValidatePilzTrajectory(
+    const PreparedPlanContext& ctx,
+    const robot_trajectory::RobotTrajectory& trajectory,
+    const std::atomic<bool>& cancel_requested, int32_t& out_moveit_code) const {
+  const absl::Status dense_status = ValidateTrajectoryDenseCollisions(
+      *ctx.scene, trajectory, ctx.arm_jmg, kPilzDenseValidationStepRad,
+      cancel_requested, out_moveit_code);
+  if (!dense_status.ok()) {
+    return dense_status;
+  }
+  if (!ctx.has_cartesian_target ||
+      ctx.world_joint_limits.min_positions.empty()) {
+    return absl::OkStatus();
+  }
+  JointTrajectory pilz_check;
+  const absl::Status ext_status = ExtractCanonicalGeometricWaypoints(
+      trajectory, config_.canonical_joint_names, pilz_check);
+  if (!ext_status.ok()) {
+    out_moveit_code = MoveItErrorCodes::FAILURE;
+    return ext_status;
+  }
+  const absl::Status lim_status =
+      ValidateTrajectoryJointLimits(pilz_check, ctx.world_joint_limits);
+  if (!lim_status.ok()) {
+    out_moveit_code = MoveItErrorCodes::GOAL_STATE_INVALID;
+    return lim_status;
+  }
+  return absl::OkStatus();
+}
+
 absl::StatusOr<robot_trajectory::RobotTrajectoryPtr>
 MotionPlanningPipeline::ExecuteFreeMotionPlan(
     const PlanMotionAction::Goal& goal, PreparedPlanContext& ctx,
@@ -1077,14 +1150,20 @@ MotionPlanningPipeline::ExecuteFreeMotionPlan(
     return pipe_or.status();
   }
   ConfigureFreePipelineRequest(goal, pipeline_name, ctx.req);
+  // Only OMPL accepts joint path_constraints; Pilz rejects non-empty
+  // path_constraints and relies on post-plan ValidateTrajectoryJointLimits.
+  if (pipeline_name == "motion_ompl") {
+    PopulateWorldJointPathConstraints(ctx.robot_model,
+                                      config_.canonical_joint_names,
+                                      ctx.world_joint_limits, ctx.req);
+  }
   auto traj_or = PlanWithPipeline(*pipe_or, ctx.scene, ctx.req,
                                   cancel_requested, out_moveit_code);
   if (traj_or.ok() && pipeline_name == "pilz_industrial_motion_planner") {
-    const absl::Status dense_status = ValidateTrajectoryDenseCollisions(
-        *ctx.scene, *(*traj_or), ctx.arm_jmg, kPilzDenseValidationStepRad,
-        cancel_requested, out_moveit_code);
-    if (!dense_status.ok()) {
-      traj_or = dense_status;
+    const absl::Status pilz_status = ValidatePilzTrajectory(
+        ctx, *(*traj_or), cancel_requested, out_moveit_code);
+    if (!pilz_status.ok()) {
+      traj_or = pilz_status;
     }
   }
   if (traj_or.ok() || cancel_requested.load() ||
@@ -1101,6 +1180,9 @@ MotionPlanningPipeline::ExecuteFreeMotionPlan(
   ctx.req.planner_id.clear();
   ctx.req.max_velocity_scaling_factor = 1.0;
   ctx.req.max_acceleration_scaling_factor = 1.0;
+  PopulateWorldJointPathConstraints(ctx.robot_model,
+                                    config_.canonical_joint_names,
+                                    ctx.world_joint_limits, ctx.req);
   return PlanWithPipeline(*ompl_or, ctx.scene, ctx.req, cancel_requested,
                           out_moveit_code);
 }
@@ -1151,14 +1233,21 @@ void MotionPlanningPipeline::PlanMotion(
     feedback_cb("extracting_waypoints");
   }
   const absl::Status extract_status = ExtractCanonicalGeometricWaypoints(
-      *(*traj_or), config_.canonical_joint_names, result.waypoints);
+      *(*traj_or), config_.canonical_joint_names, result.trajectory);
   if (!extract_status.ok()) {
     finish_error(MoveItErrorCodes::FAILURE,
                  std::string(extract_status.message()));
     return;
   }
+  const absl::Status limit_status = ValidateTrajectoryJointLimits(
+      result.trajectory, ctx_or->world_joint_limits);
+  if (!limit_status.ok()) {
+    result.trajectory = JointTrajectory();
+    finish_error(MoveItErrorCodes::GOAL_STATE_INVALID,
+                 std::string(limit_status.message()));
+    return;
+  }
 
-  result.joint_names = config_.canonical_joint_names;
   result.error_code.val = MoveItErrorCodes::SUCCESS;
   result.error_message.clear();
   result.planning_time_sec =

@@ -51,14 +51,18 @@ float64 timeout_sec
 string planning_pipeline
 string planner_id
 int32 num_planning_attempts
+# Joint-space tolerance: radians for revolute joints, meters for prismatic joints.
 float64 goal_joint_tolerance
 float64 goal_position_tolerance_m
 float64 goal_orientation_tolerance_rad
 float64 cartesian_step_m
 ---
 # --- Result ---
-string[] joint_names
-moveit_planning_interfaces/JointWaypoint[] waypoints
+# Geometric joint path in canonical ICON joint order.
+# Timing and dynamics fields (velocities, accelerations, effort,
+# time_from_start) are intentionally left empty and are not used because
+# time parameterization is carried out downstream.
+trajectory_msgs/JointTrajectory trajectory
 float64 planning_time_sec
 moveit_msgs/MoveItErrorCodes error_code
 string error_message

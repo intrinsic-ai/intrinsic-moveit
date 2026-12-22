@@ -49,6 +49,7 @@ find_package(tf2_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(shape_msgs REQUIRED)
+find_package(trajectory_msgs REQUIRED)
 find_package(geometric_shapes REQUIRED)
 find_package(flowstate_ros_bridge REQUIRED)
 find_package(Eigen3 REQUIRED)
@@ -98,6 +99,7 @@ target_link_libraries(moveit_planning_node
   ${geometry_msgs_TARGETS}
   ${sensor_msgs_TARGETS}
   ${shape_msgs_TARGETS}
+  ${trajectory_msgs_TARGETS}
   ${tf2_msgs_TARGETS}
   ${moveit_msgs_TARGETS}
   ${moveit_core_TARGETS}
@@ -283,6 +285,7 @@ if(BUILD_TESTING)
     ${geometry_msgs_TARGETS}
     ${sensor_msgs_TARGETS}
     ${shape_msgs_TARGETS}
+    ${trajectory_msgs_TARGETS}
     ${tf2_msgs_TARGETS}
     ${moveit_msgs_TARGETS}
     ${moveit_core_TARGETS}

@@ -48,6 +48,7 @@ limitations under the License.
   <depend>geometry_msgs</depend>
   <depend>sensor_msgs</depend>
   <depend>shape_msgs</depend>
+  <depend>trajectory_msgs</depend>
   <depend>geometric_shapes</depend>
   <depend>flowstate_ros_bridge</depend>
 

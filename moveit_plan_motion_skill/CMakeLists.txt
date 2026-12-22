@@ -28,6 +28,7 @@ find_package(rclcpp_action REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(moveit_msgs REQUIRED)
 find_package(moveit_planning_interfaces REQUIRED)
+find_package(trajectory_msgs REQUIRED)
 
 # Intrinsic Dependencies
 find_package(intrinsic_sdk_cmake REQUIRED)
@@ -86,6 +87,7 @@ target_link_libraries(moveit_plan_motion_skill
   ${geometry_msgs_TARGETS}
   ${moveit_msgs_TARGETS}
   ${moveit_planning_interfaces_TARGETS}
+  ${trajectory_msgs_TARGETS}
 )
 add_dependencies(moveit_plan_motion_skill moveit_plan_motion_skill_config)
 

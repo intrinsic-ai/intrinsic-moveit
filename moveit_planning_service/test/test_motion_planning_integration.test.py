@@ -107,8 +107,15 @@ class TestMotionPlanningIntegration(unittest.TestCase):
             resp = self._send_and_wait(goal)
             self.assertEqual(resp.status, GoalStatus.STATUS_SUCCEEDED)
             self.assertEqual(resp.result.error_code.val, MoveItErrorCodes.SUCCESS)
-            self.assertEqual(list(resp.result.joint_names), self.EXPECTED_JOINTS)
-            self.assertGreaterEqual(len(resp.result.waypoints), 2)
+            self.assertEqual(
+                list(resp.result.trajectory.joint_names), self.EXPECTED_JOINTS
+            )
+            self.assertGreaterEqual(len(resp.result.trajectory.points), 2)
+            for pt in resp.result.trajectory.points:
+                self.assertEqual(len(pt.positions), len(self.EXPECTED_JOINTS))
+                self.assertEqual(len(pt.velocities), 0)
+                self.assertEqual(len(pt.accelerations), 0)
+                self.assertEqual(len(pt.effort), 0)
 
     def test_relative_linear_cartesian(self):
         goal = PlanMotion.Goal()
@@ -124,4 +131,28 @@ class TestMotionPlanningIntegration(unittest.TestCase):
         resp = self._send_and_wait(goal)
         self.assertEqual(resp.status, GoalStatus.STATUS_SUCCEEDED)
         self.assertEqual(resp.result.error_code.val, MoveItErrorCodes.SUCCESS)
-        self.assertGreaterEqual(len(resp.result.waypoints), 2)
+        self.assertEqual(
+            list(resp.result.trajectory.joint_names), self.EXPECTED_JOINTS
+        )
+        self.assertGreaterEqual(len(resp.result.trajectory.points), 2)
+        for pt in resp.result.trajectory.points:
+            self.assertEqual(len(pt.positions), len(self.EXPECTED_JOINTS))
+            self.assertEqual(len(pt.velocities), 0)
+            self.assertEqual(len(pt.accelerations), 0)
+            self.assertEqual(len(pt.effort), 0)
+
+    def test_rejects_wrist_3_beyond_omts_application_limits(self):
+        goal = PlanMotion.Goal()
+        goal.group_name = 'ur_manipulator'
+        goal.target_type = PlanMotion.Goal.TARGET_TYPE_JOINT
+        goal.motion_type = PlanMotion.Goal.MOTION_TYPE_ANY
+        goal.start_joint_positions = [0.0, -1.5708, -1.5708, -1.5708, 1.5708, 0.0]
+        # -3.70 rad is below OMTS wrist_3_joint min_position (-3.6651914 rad).
+        goal.goal_joint_positions = [0.0, -1.5708, -1.5708, -1.5708, 1.5708, -3.70]
+        goal.timeout_sec = 5.0
+
+        resp = self._send_and_wait(goal)
+        self.assertEqual(resp.status, GoalStatus.STATUS_ABORTED)
+        self.assertEqual(
+            resp.result.error_code.val, MoveItErrorCodes.GOAL_STATE_INVALID
+        )
