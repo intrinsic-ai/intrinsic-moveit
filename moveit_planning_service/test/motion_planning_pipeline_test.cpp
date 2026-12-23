@@ -31,6 +31,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iomanip>
 #include <limits>
 #include <memory>
@@ -43,6 +44,7 @@
 #include <moveit/utils/eigen_test_utils.hpp>
 #include <moveit/utils/robot_model_test_utils.hpp>
 #include <moveit_msgs/msg/collision_object.hpp>
+#include <moveit_msgs/msg/display_trajectory.hpp>
 #include <moveit_msgs/msg/move_it_error_codes.hpp>
 #include <moveit_msgs/srv/get_planning_scene.hpp>
 #include <mutex>
@@ -63,12 +65,17 @@ namespace moveit_planning_service {
 namespace {
 
 using MoveItErrorCodes = moveit_msgs::msg::MoveItErrorCodes;
+using DisplayTrajectory = moveit_msgs::msg::DisplayTrajectory;
 using JointTrajectory = trajectory_msgs::msg::JointTrajectory;
 using JointTrajectoryPoint = trajectory_msgs::msg::JointTrajectoryPoint;
 using RobotModelPtr = ::moveit::core::RobotModelPtr;
 using RobotState = moveit::core::RobotState;
 using JointModelGroup = moveit::core::JointModelGroup;
 using ObjectWorldService = intrinsic_proto::world::ObjectWorldService;
+using WorldObjectProto = intrinsic_proto::world::Object;
+using WorldObjectType = intrinsic_proto::world::ObjectType;
+using EigenQuaterniond = intrinsic::eigenmath::Quaterniond;
+using SingleThreadedExecutor = rclcpp::executors::SingleThreadedExecutor;
 
 // Real cell model loader using xacro (loadTestingRobotModel cannot parse
 // xacro).
@@ -932,14 +939,22 @@ TEST(MotionPlanningPipelineTest,
   server->Shutdown();
 }
 
-moveit::core::RobotModelPtr BuildCartesian4DofTestModel() {
-  static constexpr const char* kUrdf = R"(
+moveit::core::RobotModelPtr BuildCartesian4DofTestModel(
+    bool with_link2_collision = false) {
+  const std::string link2_xml = with_link2_collision
+                                    ? R"(<link name="link2">
+        <collision>
+          <geometry><box size="0.04 0.04 0.04"/></geometry>
+        </collision>
+      </link>)"
+                                    : R"(<link name="link2"/>)";
+  const std::string urdf_xml = std::string(R"(
     <robot name="cartesian_4dof">
       <link name="base_link"/>
       <link name="x_link"/>
       <link name="y_link"/>
       <link name="z_link"/>
-      <link name="link2"/>
+      )") + link2_xml + R"(
       <joint name="jx" type="prismatic">
         <parent link="base_link"/><child link="x_link"/>
         <axis xyz="1 0 0"/>
@@ -967,7 +982,7 @@ moveit::core::RobotModelPtr BuildCartesian4DofTestModel() {
         <chain base_link="base_link" tip_link="link2"/>
       </group>
     </robot>)";
-  const auto urdf_model = urdf::parseURDF(kUrdf);
+  const auto urdf_model = urdf::parseURDF(urdf_xml);
   if (!urdf_model) {
     return nullptr;
   }
@@ -980,6 +995,10 @@ moveit::core::RobotModelPtr BuildCartesian4DofTestModel() {
 
 class AnalyticalCartesian4DofSolver : public kinematics::KinematicsBase {
  public:
+  explicit AnalyticalCartesian4DofSolver(
+      double max_x = std::numeric_limits<double>::infinity())
+      : max_x_(max_x) {}
+
   void Configure(const moveit::core::RobotModel& robot_model) {
     storeValues(robot_model, "arm", "base_link", {"link2"}, 0.01);
   }
@@ -989,6 +1008,10 @@ class AnalyticalCartesian4DofSolver : public kinematics::KinematicsBase {
                      std::vector<double>& solution,
                      moveit_msgs::msg::MoveItErrorCodes& error_code,
                      const kinematics::KinematicsQueryOptions&) const override {
+    if (ik_pose.position.x > max_x_) {
+      error_code.val = MoveItErrorCodes::NO_IK_SOLUTION;
+      return false;
+    }
     const Eigen::Quaterniond q(ik_pose.orientation.w, ik_pose.orientation.x,
                                ik_pose.orientation.y, ik_pose.orientation.z);
     const Eigen::Vector3d x_axis = q.normalized() * Eigen::Vector3d::UnitX();
@@ -1067,6 +1090,7 @@ class AnalyticalCartesian4DofSolver : public kinematics::KinematicsBase {
   }
 
  private:
+  double max_x_ = std::numeric_limits<double>::infinity();
   std::vector<std::string> joint_names_{"jx", "jy", "jz", "jrz"};
   std::vector<std::string> link_names_{"link2"};
 };
@@ -1749,6 +1773,207 @@ TEST(MotionPlanningPipelineTest,
                 scene, joints, nan_bounds)
                 .code(),
             absl::StatusCode::kInvalidArgument);
+}
+
+TEST(MotionPlanningPipelineTest,
+     PlanMotionPublishesDisplayTrajectoryForLiveWorldOnlyAndReportsStopReason) {
+  const auto robot_model =
+      BuildCartesian4DofTestModel(/*with_link2_collision=*/true);
+  ASSERT_NE(robot_model, nullptr);
+  auto* arm_jmg = robot_model->getJointModelGroup("arm");
+  ASSERT_NE(arm_jmg, nullptr);
+  arm_jmg->setSolverAllocators(
+      [](const JointModelGroup* jmg) -> kinematics::KinematicsBasePtr {
+        auto solver = std::make_shared<AnalyticalCartesian4DofSolver>(
+            /*max_x=*/1.0);
+        solver->Configure(jmg->getParentModel());
+        return solver;
+      });
+
+  FakeObjectWorldService fake_service;
+  fake_service.root_obj = MakeRootObjectProto();
+  fake_service.robot_obj =
+      MakeRobotObjectProto("synthetic_robot", {0.2, 0.0, 0.0, 0.0});
+  fake_service.objects = {fake_service.root_obj, fake_service.robot_obj};
+  fake_service.transforms["robot-id"] = intrinsic::Pose3d::Identity();
+
+  grpc::ServerBuilder builder;
+  builder.RegisterService(&fake_service);
+  auto server = builder.BuildAndStart();
+  ASSERT_NE(server, nullptr);
+  auto channel = server->InProcessChannel(grpc::ChannelArguments());
+  std::shared_ptr<MotionPlanningPipeline::ObjectWorldStub> stub =
+      ObjectWorldService::NewStub(channel);
+
+  const std::string topic = "/test_display_planned_path";
+  auto node = std::make_shared<rclcpp::Node>("motion_pipeline_display_test");
+  std::mutex rx_mutex;
+  std::vector<DisplayTrajectory> received;
+  std::promise<void> first_msg_promise;
+  std::promise<void> second_msg_promise;
+  std::size_t promise_count = 0;
+  auto sub = node->create_subscription<DisplayTrajectory>(
+      topic, rclcpp::QoS(10),
+      [&rx_mutex, &received, &first_msg_promise, &second_msg_promise,
+       &promise_count](DisplayTrajectory::ConstSharedPtr msg) {
+        std::lock_guard<std::mutex> lock(rx_mutex);
+        received.push_back(*msg);
+        ++promise_count;
+        if (promise_count == 1) {
+          first_msg_promise.set_value();
+        } else if (promise_count == 2) {
+          second_msg_promise.set_value();
+        }
+      });
+
+  MotionPlanningPipelineConfig cfg;
+  cfg.use_mock_hardware = false;
+  cfg.publish_robot_base_tf = false;
+  cfg.default_group_name = "arm";
+  cfg.default_tool_frame = "link2";
+  cfg.default_robot_object_name = "synthetic_robot";
+  cfg.canonical_joint_names = {"jx", "jy", "jz", "jrz"};
+  cfg.display_planned_path_topic = topic;
+  MotionPlanningPipeline pipeline(node, /*planning_scene_client=*/nullptr,
+                                  /*scene_synchronizer=*/nullptr, stub, cfg,
+                                  robot_model);
+
+  // Empty display_planned_path_topic disables publisher creation cleanly.
+  {
+    MotionPlanningPipelineConfig quiet_cfg = cfg;
+    quiet_cfg.display_planned_path_topic.clear();
+    MotionPlanningPipeline quiet_pipeline(
+        node, /*planning_scene_client=*/nullptr,
+        /*scene_synchronizer=*/nullptr, stub, quiet_cfg, robot_model);
+    EXPECT_EQ(node->count_publishers(topic), 1u);
+  }
+
+  SingleThreadedExecutor exec;
+  exec.add_node(node);
+  const auto match_deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (sub->get_publisher_count() == 0 &&
+         std::chrono::steady_clock::now() < match_deadline) {
+    exec.spin_some(std::chrono::milliseconds(10));
+  }
+  ASSERT_GT(sub->get_publisher_count(), 0u);
+
+  auto make_linear_goal = [](const std::string& world_id, double target_x) {
+    MotionPlanningPipeline::PlanMotionAction::Goal goal;
+    goal.world_id = world_id;
+    goal.group_name = "arm";
+    goal.tool_frame = "link2";
+    goal.motion_type =
+        MotionPlanningPipeline::PlanMotionAction::Goal::MOTION_TYPE_LINEAR;
+    goal.planning_pipeline = "cartesian";
+    goal.target_type = MotionPlanningPipeline::PlanMotionAction::Goal::
+        TARGET_TYPE_CARTESIAN_POSE;
+    goal.target_pose.header.frame_id = "base_link";
+    goal.target_pose.pose.position.x = target_x;
+    goal.target_pose.pose.orientation.w = 1.0;
+    return goal;
+  };
+
+  // 1. Live "world" and default "" world_id plans publish DisplayTrajectory
+  // with populated trajectory_start.
+  {
+    MotionPlanningPipeline::PlanMotionAction::Result result;
+    std::atomic<bool> cancel{false};
+    pipeline.PlanMotion(make_linear_goal("world", 0.4), result, cancel);
+    ASSERT_EQ(result.error_code.val, MoveItErrorCodes::SUCCESS)
+        << result.error_message;
+    exec.spin_until_future_complete(first_msg_promise.get_future(),
+                                    std::chrono::seconds(2));
+    {
+      std::lock_guard<std::mutex> lock(rx_mutex);
+      ASSERT_EQ(received.size(), 1u);
+      EXPECT_EQ(received.front().model_id, robot_model->getName());
+      EXPECT_FALSE(
+          received.front().trajectory_start.joint_state.position.empty());
+      ASSERT_EQ(received.front().trajectory.size(), 1u);
+      EXPECT_FALSE(
+          received.front().trajectory.front().joint_trajectory.points.empty());
+    }
+
+    MotionPlanningPipeline::PlanMotionAction::Result default_world_result;
+    pipeline.PlanMotion(make_linear_goal("", 0.4), default_world_result,
+                        cancel);
+    ASSERT_EQ(default_world_result.error_code.val, MoveItErrorCodes::SUCCESS)
+        << default_world_result.error_message;
+    exec.spin_until_future_complete(second_msg_promise.get_future(),
+                                    std::chrono::seconds(2));
+    std::lock_guard<std::mutex> lock(rx_mutex);
+    ASSERT_EQ(received.size(), 2u);
+  }
+
+  // 2. Preview world_id does NOT leak a DisplayTrajectory into RViz.
+  {
+    MotionPlanningPipeline::PlanMotionAction::Result result;
+    std::atomic<bool> cancel{false};
+    pipeline.PlanMotion(make_linear_goal("preview-42", 0.4), result, cancel);
+    ASSERT_EQ(result.error_code.val, MoveItErrorCodes::SUCCESS)
+        << result.error_message;
+    std::promise<void> idle_promise;
+    exec.spin_until_future_complete(idle_promise.get_future(),
+                                    std::chrono::milliseconds(100));
+    std::lock_guard<std::mutex> lock(rx_mutex);
+    EXPECT_EQ(received.size(), 2u);
+  }
+
+  // 3. Partial Cartesian interpolation blocked by IK stops cleanly and reports
+  // "IK or joint-limit stop".
+  {
+    MotionPlanningPipeline::PlanMotionAction::Result result;
+    std::atomic<bool> cancel{false};
+    pipeline.PlanMotion(make_linear_goal("world", 1.5), result, cancel);
+    EXPECT_EQ(result.error_code.val, MoveItErrorCodes::PLANNING_FAILED);
+    EXPECT_NE(result.error_message.find("IK or joint-limit stop"),
+              std::string::npos)
+        << result.error_message;
+  }
+
+  // 4. Partial Cartesian interpolation blocked by an obstacle reports the
+  // exact colliding link pair.
+  {
+    WorldObjectProto wall;
+    wall.set_id("wall-id");
+    wall.set_name("blocker_wall");
+    wall.set_type(WorldObjectType::PHYSICAL_OBJECT);
+    wall.mutable_parent()->set_id("root-id");
+    auto& entity = (*wall.mutable_entities())["wall-body-id"];
+    entity.set_id("wall-body-id");
+    entity.set_name("body");
+    auto& geom_set = (*entity.mutable_geometry_component()
+                           ->mutable_named_geometries())["Intrinsic_Collision"];
+    auto& named = (*geom_set.mutable_named_geometries())["box"];
+    auto* prim = named.mutable_geometry()
+                     ->mutable_inline_geometry_data()
+                     ->mutable_exact_geometry()
+                     ->mutable_primitive_set()
+                     ->add_primitives();
+    prim->mutable_shape()->mutable_box()->mutable_size()->set_x(0.06);
+    prim->mutable_shape()->mutable_box()->mutable_size()->set_y(0.20);
+    prim->mutable_shape()->mutable_box()->mutable_size()->set_z(0.20);
+
+    fake_service.objects = {fake_service.root_obj, fake_service.robot_obj,
+                            wall};
+    fake_service.transforms["wall-id"] =
+        intrinsic::Pose3d(EigenQuaterniond::Identity(),
+                          intrinsic::eigenmath::Vector3d(0.50, 0.0, 0.0));
+
+    MotionPlanningPipeline::PlanMotionAction::Result result;
+    std::atomic<bool> cancel{false};
+    pipeline.PlanMotion(make_linear_goal("world", 0.8), result, cancel);
+    EXPECT_EQ(result.error_code.val, MoveItErrorCodes::PLANNING_FAILED);
+    EXPECT_NE(result.error_message.find("Blocked by collision:"),
+              std::string::npos)
+        << result.error_message;
+    EXPECT_NE(result.error_message.find("blocker_wall/body"), std::string::npos)
+        << result.error_message;
+  }
+
+  exec.remove_node(node);
+  server->Shutdown();
 }
 
 }  // namespace

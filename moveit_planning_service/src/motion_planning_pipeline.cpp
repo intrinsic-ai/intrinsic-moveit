@@ -29,7 +29,9 @@
 #include <moveit/robot_state/conversions.hpp>
 #include <moveit/robot_state/robot_state.hpp>
 #include <moveit/utils/moveit_error_code.hpp>
+#include <moveit_msgs/msg/display_trajectory.hpp>
 #include <moveit_msgs/msg/move_it_error_codes.hpp>
+#include <moveit_msgs/msg/robot_trajectory.hpp>
 #include <string>
 #include <thread>
 #include <trajectory_msgs/msg/joint_trajectory_point.hpp>
@@ -42,7 +44,10 @@
 
 namespace moveit_planning_service {
 
+using ::moveit::core::JointModelGroup;
 using ::moveit::core::RobotModelConstPtr;
+using ::moveit::core::RobotState;
+using ::moveit_msgs::msg::DisplayTrajectory;
 using ::trajectory_msgs::msg::JointTrajectory;
 using ::trajectory_msgs::msg::JointTrajectoryPoint;
 
@@ -592,6 +597,10 @@ MotionPlanningPipeline::MotionPlanningPipeline(
       config_(std::move(config)),
       robot_model_loader_(std::move(robot_model_loader)),
       robot_model_(std::move(robot_model)) {
+  if (node_ && !config_.display_planned_path_topic.empty()) {
+    display_path_pub_ = node_->create_publisher<DisplayTrajectory>(
+        config_.display_planned_path_topic, rclcpp::QoS(1));
+  }
   if (!robot_model_ && robot_model_loader_) {
     robot_model_ = robot_model_loader_->getModel();
   }
@@ -901,20 +910,27 @@ MotionPlanningPipeline::PlanLinearCartesian(
   precision.rotational = 0.01;
   precision.max_resolution = 1e-5;
 
+  std::string last_collision_pairs;
   moveit::core::GroupStateValidityCallbackFn validity_cb =
-      [&scene, &cancel_requested](moveit::core::RobotState* state,
-                                  const moveit::core::JointModelGroup* group,
-                                  const double* joint_values) -> bool {
+      [&scene, &cancel_requested, &last_collision_pairs](
+          RobotState* state, const JointModelGroup* group,
+          const double* joint_values) -> bool {
     if (cancel_requested.load()) {
       return false;
     }
     state->setJointGroupPositions(group, joint_values);
     state->update();
-    return !scene->isStateColliding(*state, group->getName());
+    if (scene->isStateColliding(*state, group->getName())) {
+      last_collision_pairs =
+          FormatCollidingPairs(*scene, *state, group->getName());
+      return false;
+    }
+    last_collision_pairs.clear();
+    return true;
   };
 
   // computeCartesianPath takes a mutable RobotState* and updates it during IK.
-  moveit::core::RobotState mutable_start_state(scene->getCurrentState());
+  RobotState mutable_start_state(scene->getCurrentState());
   std::vector<moveit::core::RobotStatePtr> traj_states;
   const moveit::core::CartesianInterpolator::Percentage fraction =
       moveit::core::CartesianInterpolator::computeCartesianPath(
@@ -929,9 +945,14 @@ MotionPlanningPipeline::PlanLinearCartesian(
   }
   if (static_cast<double>(fraction) < 0.999 || traj_states.empty()) {
     out_moveit_code = MoveItErrorCodes::PLANNING_FAILED;
+    const std::string detail =
+        last_collision_pairs.empty()
+            ? " No collision reported (IK or joint-limit stop)."
+            : absl::StrCat(" Blocked by collision: ", last_collision_pairs,
+                           ".");
     return absl::InternalError(absl::StrFormat(
-        "Cartesian interpolation achieved only %.1f%% (required >= 99.9%%).",
-        static_cast<double>(fraction) * 100.0));
+        "Cartesian interpolation achieved only %.1f%% (required >= 99.9%%).%s",
+        static_cast<double>(fraction) * 100.0, detail));
   }
 
   const absl::Status jump_status =
@@ -1211,6 +1232,25 @@ MotionPlanningPipeline::ExecuteFreeMotionPlan(
                           out_moveit_code);
 }
 
+void MotionPlanningPipeline::PublishDisplayTrajectory(
+    const PlanMotionAction::Goal& goal, const PreparedPlanContext& ctx,
+    const robot_trajectory::RobotTrajectory& trajectory) const {
+  if (!display_path_pub_) {
+    return;
+  }
+  // Keep isolated --simulation_mode=preview worlds out of live RViz previews.
+  if (!goal.world_id.empty() && goal.world_id != "world") {
+    return;
+  }
+  DisplayTrajectory display_msg;
+  display_msg.model_id = ctx.robot_model->getName();
+  display_msg.trajectory_start = ctx.req.start_state;
+  moveit_msgs::msg::RobotTrajectory traj_msg;
+  trajectory.getRobotTrajectoryMsg(traj_msg);
+  display_msg.trajectory.push_back(std::move(traj_msg));
+  display_path_pub_->publish(display_msg);
+}
+
 void MotionPlanningPipeline::PlanMotion(
     const PlanMotionAction::Goal& goal, PlanMotionAction::Result& result,
     const std::atomic<bool>& cancel_requested,
@@ -1272,6 +1312,7 @@ void MotionPlanningPipeline::PlanMotion(
     return;
   }
 
+  PublishDisplayTrajectory(goal, *ctx_or, *(*traj_or));
   result.error_code.val = MoveItErrorCodes::SUCCESS;
   result.error_message.clear();
   result.planning_time_sec =

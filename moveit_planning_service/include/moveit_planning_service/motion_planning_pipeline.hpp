@@ -27,6 +27,7 @@
 #include <moveit/robot_model/robot_model.hpp>
 #include <moveit/robot_model_loader/robot_model_loader.hpp>
 #include <moveit/robot_trajectory/robot_trajectory.hpp>
+#include <moveit_msgs/msg/display_trajectory.hpp>
 #include <moveit_msgs/srv/get_planning_scene.hpp>
 #include <moveit_planning_interfaces/action/plan_motion.hpp>
 #include <mutex>
@@ -64,6 +65,9 @@ struct MotionPlanningPipelineConfig {
   // robot links so OMPL/Pilz keep margin from obstacles and enclosure walls
   // without causing the mounted base_link to collide with the table.
   double robot_collision_padding_m = 0.005;
+  // Topic for RViz DisplayTrajectory previews of validated live ("world")
+  // plans. Leave empty to disable publishing.
+  std::string display_planned_path_topic = "/display_planned_path";
 };
 
 struct CollisionAliasNames {
@@ -332,7 +336,13 @@ class MotionPlanningPipeline {
       const PlanMotionAction::Goal& goal, PreparedPlanContext& ctx,
       const std::atomic<bool>& cancel_requested, int32_t& out_moveit_code);
 
+  void PublishDisplayTrajectory(
+      const PlanMotionAction::Goal& goal, const PreparedPlanContext& ctx,
+      const robot_trajectory::RobotTrajectory& trajectory) const;
+
   rclcpp::Node::SharedPtr node_;
+  rclcpp::Publisher<moveit_msgs::msg::DisplayTrajectory>::SharedPtr
+      display_path_pub_;
   PlanningSceneClient::SharedPtr planning_scene_client_;
   std::shared_ptr<MoveitSceneSynchronizer> scene_synchronizer_;
   std::shared_ptr<ObjectWorldStub> object_world_stub_;
