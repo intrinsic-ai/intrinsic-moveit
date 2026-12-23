@@ -57,6 +57,16 @@ POSSIBILITY OF SUCH DAMAGE.
         <link name="hande_hande_finger_link_l"/>
         <link name="hande_hande_finger_link_r"/>
     </group>
+    <group name="gripper">
+        <group name="hand"/>
+    </group>
+    <group name="camera_mount">
+        <link name="camera_mount_link"/>
+    </group>
+    <group name="orbbec_camera">
+        <link name="orbbec_camera_link"/>
+        <link name="orbbec_camera_mesh_centroid_frame"/>
+    </group>
     <group_state name="open" group="hand">
         <joint name="hande_left_finger_joint" value="-0.001"/>
     </group_state>

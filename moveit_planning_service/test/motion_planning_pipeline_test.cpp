@@ -65,17 +65,19 @@ namespace {
 using MoveItErrorCodes = moveit_msgs::msg::MoveItErrorCodes;
 using JointTrajectory = trajectory_msgs::msg::JointTrajectory;
 using JointTrajectoryPoint = trajectory_msgs::msg::JointTrajectoryPoint;
+using RobotModelPtr = ::moveit::core::RobotModelPtr;
 using RobotState = moveit::core::RobotState;
 using JointModelGroup = moveit::core::JointModelGroup;
 using ObjectWorldService = intrinsic_proto::world::ObjectWorldService;
 
-// Real OMTS model loader using xacro (loadTestingRobotModel cannot parse
+// Real cell model loader using xacro (loadTestingRobotModel cannot parse
 // xacro).
-moveit::core::RobotModelPtr LoadOmtsRobotModel() {
+RobotModelPtr LoadCellRobotModel(const std::string& cell_name) {
   const std::filesystem::path share_dir(
-      ament_index_cpp::get_package_share_directory("omts_moveit_config"));
-  const auto xacro_path = share_dir / "config" / "omts.urdf.xacro";
-  const auto srdf_path = share_dir / "config" / "omts.srdf";
+      ament_index_cpp::get_package_share_directory(cell_name +
+                                                   "_moveit_config"));
+  const auto xacro_path = share_dir / "config" / (cell_name + ".urdf.xacro");
+  const auto srdf_path = share_dir / "config" / (cell_name + ".srdf");
 
   std::array<char, 4096> buf{};
   std::string urdf_xml;
@@ -103,10 +105,12 @@ moveit::core::RobotModelPtr LoadOmtsRobotModel() {
   return std::make_shared<moveit::core::RobotModel>(urdf_model, srdf_model);
 }
 
+RobotModelPtr LoadOmtsRobotModel() { return LoadCellRobotModel("omts"); }
+
 // Fast in-memory 2-DOF arm for synthetic unit tests (no xacro invocation).
 // Collision box lives only on link2 at radius 0.5 m to avoid adjacent-link
 // self-collisions in synthetic tests.
-moveit::core::RobotModelPtr BuildSyntheticArmModel() {
+RobotModelPtr BuildSyntheticArmModel() {
   moveit::core::RobotModelBuilder builder("synthetic_arm", "base_link");
   geometry_msgs::msg::Pose identity;
   identity.orientation.w = 1.0;
@@ -226,37 +230,100 @@ TEST(MotionPlanningPipelineTest, PoseMsgToIsometryDefaultsZeroQuatToIdentity) {
 
 TEST(MotionPlanningPipelineTest,
      ExpandCollisionEntryNamesHandlesGroupsAliasesAndPrefixes) {
-  const auto robot_model = LoadOmtsRobotModel();
-  ASSERT_NE(robot_model, nullptr);
+  for (const std::string& cell_name :
+       {std::string("omts"), std::string("lab_bb_01")}) {
+    SCOPED_TRACE("cell=" + cell_name);
+    const auto robot_model = LoadCellRobotModel(cell_name);
+    ASSERT_NE(robot_model, nullptr);
 
-  planning_scene::PlanningScene scene(robot_model);
-  scene.getWorldNonConst()->addToObject(
-      "raw_stock_2x3x5/whole", Eigen::Isometry3d::Identity(),
-      {std::make_shared<const shapes::Box>(0.05, 0.12, 0.07)},
-      {Eigen::Isometry3d::Identity()});
+    planning_scene::PlanningScene scene(robot_model);
+    scene.getWorldNonConst()->addToObject(
+        "raw_stock_2x3x5/whole", Eigen::Isometry3d::Identity(),
+        {std::make_shared<const shapes::Box>(0.05, 0.12, 0.07)},
+        {Eigen::Isometry3d::Identity()});
+    scene.getWorldNonConst()->addToObject(
+        "base/part", Eigen::Isometry3d::Identity(),
+        {std::make_shared<const shapes::Box>(0.05, 0.05, 0.05)},
+        {Eigen::Isometry3d::Identity()});
 
-  const CollisionAliasNames aliases{"ur_module", "ur_manipulator", "hand"};
-  const auto gripper_links = MotionPlanningPipeline::ExpandCollisionEntryNames(
-      "gripper", robot_model, scene, aliases);
-  EXPECT_NE(std::find(gripper_links.begin(), gripper_links.end(),
-                      "hande_hande_base_link"),
-            gripper_links.end());
+    const CollisionAliasNames aliases{"ur_module", "ur_manipulator"};
+    const auto gripper_links =
+        MotionPlanningPipeline::ExpandCollisionEntryNames(
+            "gripper", robot_model, scene, aliases);
+    for (const std::string& expected :
+         {"hande_hande_base_link", "gripper_base_link",
+          "hande_hande_finger_link_l", "hande_hande_finger_link_r"}) {
+      EXPECT_NE(std::find(gripper_links.begin(), gripper_links.end(), expected),
+                gripper_links.end())
+          << "Missing gripper link " << expected;
+    }
 
-  const auto arm_links = MotionPlanningPipeline::ExpandCollisionEntryNames(
-      "ur_module", robot_model, scene, aliases);
-  EXPECT_NE(std::find(arm_links.begin(), arm_links.end(), "forearm_link"),
-            arm_links.end());
+    const auto camera_links = MotionPlanningPipeline::ExpandCollisionEntryNames(
+        "orbbec_camera", robot_model, scene, aliases);
+    EXPECT_NE(std::find(camera_links.begin(), camera_links.end(),
+                        "orbbec_camera_link"),
+              camera_links.end());
+    EXPECT_NE(std::find(camera_links.begin(), camera_links.end(),
+                        "orbbec_camera_mesh_centroid_frame"),
+              camera_links.end());
 
-  const auto stock_ids = MotionPlanningPipeline::ExpandCollisionEntryNames(
-      "raw_stock_2x3x5", robot_model, scene, aliases);
-  ASSERT_EQ(stock_ids.size(), 1u);
-  EXPECT_EQ(stock_ids[0], "raw_stock_2x3x5/whole");
+    const auto mount_links = MotionPlanningPipeline::ExpandCollisionEntryNames(
+        "camera_mount", robot_model, scene, aliases);
+    EXPECT_NE(
+        std::find(mount_links.begin(), mount_links.end(), "camera_mount_link"),
+        mount_links.end());
 
-  const auto mapped_ids = MotionPlanningPipeline::ExpandCollisionEntryNames(
-      "obj-id-123", robot_model, scene, aliases,
-      {{"obj-id-123", "raw_stock_2x3x5"}});
-  ASSERT_EQ(mapped_ids.size(), 1u);
-  EXPECT_EQ(mapped_ids[0], "raw_stock_2x3x5/whole");
+    const auto arm_links = MotionPlanningPipeline::ExpandCollisionEntryNames(
+        "ur_module", robot_model, scene, aliases);
+    EXPECT_NE(std::find(arm_links.begin(), arm_links.end(), "forearm_link"),
+              arm_links.end());
+
+    const auto stock_ids = MotionPlanningPipeline::ExpandCollisionEntryNames(
+        "raw_stock_2x3x5", robot_model, scene, aliases);
+    ASSERT_EQ(stock_ids.size(), 1u);
+    EXPECT_EQ(stock_ids[0], "raw_stock_2x3x5/whole");
+
+    const auto mapped_ids = MotionPlanningPipeline::ExpandCollisionEntryNames(
+        "obj-id-123", robot_model, scene, aliases,
+        {{"obj-id-123", "raw_stock_2x3x5"}});
+    ASSERT_EQ(mapped_ids.size(), 1u);
+    EXPECT_EQ(mapped_ids[0], "raw_stock_2x3x5/whole");
+
+    // Leading '/' is stripped and empty / "/" inputs return empty.
+    const auto slashed_ids = MotionPlanningPipeline::ExpandCollisionEntryNames(
+        "/raw_stock_2x3x5", robot_model, scene, aliases);
+    ASSERT_EQ(slashed_ids.size(), 1u);
+    EXPECT_EQ(slashed_ids[0], "raw_stock_2x3x5/whole");
+    EXPECT_TRUE(MotionPlanningPipeline::ExpandCollisionEntryNames(
+                    "", robot_model, scene, aliases)
+                    .empty());
+    EXPECT_TRUE(MotionPlanningPipeline::ExpandCollisionEntryNames(
+                    "/", robot_model, scene, aliases)
+                    .empty());
+
+    // Attached bodies expand by exact name or '<name>/' prefix.
+    scene.getCurrentStateNonConst().attachBody(
+        "held_part/body", Eigen::Isometry3d::Identity(),
+        {std::make_shared<const shapes::Box>(0.04, 0.04, 0.04)},
+        EigenSTL::vector_Isometry3d{Eigen::Isometry3d::Identity()},
+        std::set<std::string>{"hande_hande_base_link"}, "flange");
+    const auto attached_ids = MotionPlanningPipeline::ExpandCollisionEntryNames(
+        "held_part", robot_model, scene, aliases);
+    ASSERT_EQ(attached_ids.size(), 1u);
+    EXPECT_EQ(attached_ids[0], "held_part/body");
+
+    // Scene stems that share URDF link prefixes must not whitelist robot links.
+    const auto base_ids = MotionPlanningPipeline::ExpandCollisionEntryNames(
+        "base", robot_model, scene, aliases);
+    ASSERT_EQ(base_ids.size(), 1u);
+    EXPECT_EQ(base_ids[0], "base/part");
+    for (const std::string& stem : {"wrist", "shoulder", "hande"}) {
+      const auto stem_ids = MotionPlanningPipeline::ExpandCollisionEntryNames(
+          stem, robot_model, scene, aliases);
+      ASSERT_EQ(stem_ids.size(), 1u);
+      EXPECT_EQ(stem_ids[0], stem);
+    }
+  }
 }
 
 TEST(MotionPlanningPipelineTest,
@@ -1222,7 +1289,7 @@ TEST(MotionPlanningPipelineTest,
   }
   EXPECT_TRUE(found_forearm_mount);
 
-  const CollisionAliasNames aliases{"ur_module", "ur_manipulator", "hand"};
+  const CollisionAliasNames aliases{"ur_module", "ur_manipulator"};
   const auto expanded = MotionPlanningPipeline::ExpandCollisionEntryNames(
       "camera_mount", robot_model, scene, aliases);
   EXPECT_NE(std::find(expanded.begin(), expanded.end(), "camera_mount_link"),

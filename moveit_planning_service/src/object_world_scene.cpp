@@ -297,16 +297,6 @@ void AddGroupLinksToSet(const RobotModelConstPtr& robot_model,
   }
 }
 
-void AddPrefixedLinksToSet(const RobotModelConstPtr& robot_model,
-                           absl::string_view prefix,
-                           std::unordered_set<std::string>& expanded) {
-  for (const auto& link : robot_model->getLinkModelNames()) {
-    if (absl::StartsWith(link, prefix)) {
-      expanded.insert(link);
-    }
-  }
-}
-
 void ExpandModelCollisionEntries(const std::string& name,
                                  const RobotModelConstPtr& robot_model,
                                  const CollisionAliasNames& aliases,
@@ -320,12 +310,8 @@ void ExpandModelCollisionEntries(const std::string& name,
   if (robot_model->hasJointModelGroup(name)) {
     AddGroupLinksToSet(robot_model, name, expanded);
   }
-  if (name == "gripper") {
-    AddGroupLinksToSet(robot_model, aliases.eef_group_name, expanded);
-  } else if (name == aliases.robot_object_name) {
+  if (name == aliases.robot_object_name) {
     AddGroupLinksToSet(robot_model, aliases.arm_group_name, expanded);
-  } else if (name == "orbbec_camera" || name == "camera_mount") {
-    AddPrefixedLinksToSet(robot_model, name, expanded);
   }
 }
 
@@ -892,10 +878,10 @@ void MotionPlanningPipeline::ApplyCollisionExclusions(
         collision_detection::CollisionDetectorAllocatorAllValid::create());
     return;
   }
-  const CollisionAliasNames aliases{
-      goal.robot_object_name.empty() ? config_.default_robot_object_name
-                                     : goal.robot_object_name,
-      arm_group_name, config_.default_eef_group_name};
+  const CollisionAliasNames aliases{goal.robot_object_name.empty()
+                                        ? config_.default_robot_object_name
+                                        : goal.robot_object_name,
+                                    arm_group_name};
   auto& acm = scene.getAllowedCollisionMatrixNonConst();
   for (const auto& pair : goal.excluded_collision_pairs) {
     const auto names_a = ExpandCollisionEntryNames(

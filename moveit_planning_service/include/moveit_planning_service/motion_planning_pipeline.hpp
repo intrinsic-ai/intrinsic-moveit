@@ -65,7 +65,6 @@ struct MotionPlanningPipelineConfig {
 struct CollisionAliasNames {
   std::string robot_object_name;
   std::string arm_group_name;
-  std::string eef_group_name;
 };
 
 using StageFeedbackCallback = std::function<void(const std::string& stage)>;
