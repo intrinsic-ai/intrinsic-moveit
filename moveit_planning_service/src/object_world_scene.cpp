@@ -1040,9 +1040,13 @@ absl::Status MotionPlanningPipeline::PopulateSceneFromMoveGroup(
     return absl::DeadlineExceededError("/get_planning_scene call timed out.");
   }
   const auto resp = future.get();
+  const auto saved_padding = out.scene->getCollisionEnv()->getLinkPadding();
   // usePlanningSceneMsg dispatches safely on both is_diff=true and false.
   if (!out.scene->usePlanningSceneMsg(resp->scene)) {
     return absl::InternalError("Failed to apply PlanningScene message.");
+  }
+  if (!saved_padding.empty()) {
+    out.scene->getCollisionEnvNonConst()->setLinkPadding(saved_padding);
   }
   out.base_link_t_root = Eigen::Isometry3d::Identity();
   out.scene->getTransformsNonConst().setTransform(out.base_link_t_root,

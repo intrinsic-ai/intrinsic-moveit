@@ -20,6 +20,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <geometry_msgs/msg/pose_stamped.hpp>
+#include <map>
 #include <moveit/collision_detection/collision_common.hpp>
 #include <moveit/kinematic_constraints/utils.hpp>
 #include <moveit/planning_interface/planning_request.hpp>
@@ -41,6 +42,7 @@
 
 namespace moveit_planning_service {
 
+using ::moveit::core::RobotModelConstPtr;
 using ::trajectory_msgs::msg::JointTrajectory;
 using ::trajectory_msgs::msg::JointTrajectoryPoint;
 
@@ -553,6 +555,26 @@ void ConfigureFreePipelineRequest(const PlanMotionGoal& goal,
   }
 }
 
+planning_scene::PlanningSceneConstPtr CreateBaseScene(
+    const RobotModelConstPtr& robot_model, double robot_collision_padding_m) {
+  auto scene = std::make_shared<planning_scene::PlanningScene>(robot_model);
+  if (std::isfinite(robot_collision_padding_m) &&
+      robot_collision_padding_m > 0.0) {
+    // Pad only robot-vs-world CollisionEnv on non-root links so OMPL/Pilz
+    // maintain clearance from obstacles and enclosure walls without pushing
+    // base_link into its mounting surface or triggering self-collisions.
+    const std::string& root_link = robot_model->getRootLinkName();
+    std::map<std::string, double> padding_map;
+    for (const std::string& link_name : robot_model->getLinkModelNames()) {
+      if (link_name != root_link) {
+        padding_map.emplace(link_name, robot_collision_padding_m);
+      }
+    }
+    scene->getCollisionEnvNonConst()->setLinkPadding(padding_map);
+  }
+  return scene;
+}
+
 }  // namespace
 
 MotionPlanningPipeline::MotionPlanningPipeline(
@@ -574,7 +596,8 @@ MotionPlanningPipeline::MotionPlanningPipeline(
     robot_model_ = robot_model_loader_->getModel();
   }
   if (robot_model_) {
-    base_scene_ = std::make_shared<planning_scene::PlanningScene>(robot_model_);
+    base_scene_ =
+        CreateBaseScene(robot_model_, config_.robot_collision_padding_m);
   }
 }
 
@@ -592,7 +615,8 @@ planning_scene::PlanningSceneConstPtr MotionPlanningPipeline::GetBaseScene() {
     }
   }
   if (robot_model_ && !base_scene_) {
-    base_scene_ = std::make_shared<planning_scene::PlanningScene>(robot_model_);
+    base_scene_ =
+        CreateBaseScene(robot_model_, config_.robot_collision_padding_m);
   }
   return base_scene_;
 }

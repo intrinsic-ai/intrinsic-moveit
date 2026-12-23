@@ -110,6 +110,65 @@ def test_xacro_renders_expected_links_joints_and_meshes(config_name: str):
         assert mesh_file.stat().st_size > 0, f'Empty mesh file: {mesh_file}'
 
 
+@pytest.mark.parametrize('config_name', ['omts', 'lab_bb_01'])
+def test_hande_finger_box_colliders(config_name: str):
+    """Hand-E finger links use the four patched primitive box colliders."""
+    _, root = _render_urdf(config_name)
+    links_by_name = {el.attrib['name']: el for el in root.findall('link')}
+    expected_by_link = {
+        'hande_hande_finger_link_l': {
+            'collision_finger_tip': (
+                [0.028, 0.0, 0.1455],
+                [0.008, 0.021, 0.023],
+            ),
+            'collision_finger_stem': (
+                [0.0309, 0.0, 0.12275],
+                [0.0098, 0.021, 0.0225],
+            ),
+            'collision_finger_mount': (
+                [0.027075, -0.014625, 0.115],
+                [0.01745, 0.00825, 0.007],
+            ),
+            'collision_rack': (
+                [0.013949, -0.01425, 0.1033],
+                [0.005967, 0.043104, 0.0164],
+            ),
+        },
+        'hande_hande_finger_link_r': {
+            'collision_finger_tip': (
+                [-0.028, 0.0, 0.1455],
+                [0.008, 0.021, 0.023],
+            ),
+            'collision_finger_stem': (
+                [-0.0309, 0.0, 0.12275],
+                [0.0098, 0.021, 0.0225],
+            ),
+            'collision_finger_mount': (
+                [-0.027075, 0.014625, 0.115],
+                [0.01745, 0.00825, 0.007],
+            ),
+            'collision_rack': (
+                [-0.014107, 0.01425, 0.1033],
+                [0.005967, 0.04339, 0.0164],
+            ),
+        },
+    }
+    for finger_link, expected_colliders in expected_by_link.items():
+        colliders = {
+            c.attrib['name']: c
+            for c in links_by_name[finger_link].findall('collision')
+        }
+        assert set(colliders) == set(expected_colliders)
+        for name, (expected_xyz, expected_size) in expected_colliders.items():
+            collider = colliders[name]
+            assert _parse_floats(
+                collider.find('origin').attrib['xyz']
+            ) == pytest.approx(expected_xyz)
+            assert _parse_floats(
+                collider.find('geometry/box').attrib['size']
+            ) == pytest.approx(expected_size)
+
+
 def test_omts_preserves_existing_offsets_and_ur5e_kinematics():
     """OMTS URDF keeps 64 mm FT spacer flange offset, TCP (z=0.14), and UR5e dimensions."""
     _, root = _render_urdf('omts')

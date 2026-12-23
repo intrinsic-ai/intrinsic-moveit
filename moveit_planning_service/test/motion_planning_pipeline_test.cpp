@@ -1297,6 +1297,96 @@ TEST(MotionPlanningPipelineTest,
 }
 
 TEST(MotionPlanningPipelineTest,
+     BaseScenePadsNonRootLinksAndDetectsEnclosureCeilingCollision) {
+  const auto robot_model = LoadOmtsRobotModel();
+  ASSERT_NE(robot_model, nullptr);
+
+  MotionPlanningPipelineConfig cfg;
+  MotionPlanningPipeline pipeline(/*node=*/nullptr,
+                                  /*planning_scene_client=*/nullptr,
+                                  /*scene_synchronizer=*/nullptr,
+                                  /*object_world_stub=*/nullptr, cfg,
+                                  robot_model);
+  const auto base_scene = pipeline.GetBaseScene();
+  ASSERT_NE(base_scene, nullptr);
+
+  const auto child_scene = base_scene->diff();
+  ASSERT_NE(child_scene, nullptr);
+  EXPECT_DOUBLE_EQ(child_scene->getCollisionEnv()->getLinkPadding("base_link"),
+                   0.0);
+  EXPECT_DOUBLE_EQ(child_scene->getCollisionEnv()->getLinkPadding(
+                       "hande_hande_finger_link_l"),
+                   cfg.robot_collision_padding_m);
+  EXPECT_DOUBLE_EQ(child_scene->getCollisionEnv()->getLinkPadding(
+                       "hande_hande_finger_link_r"),
+                   cfg.robot_collision_padding_m);
+  EXPECT_DOUBLE_EQ(child_scene->getCollisionEnvUnpadded()->getLinkPadding(
+                       "hande_hande_finger_link_r"),
+                   0.0);
+
+  // Add omts_enclosure top_collision (z=2.10, size 1.6x1.3x0.05) and
+  // table_collision (z=1.00, size 1.6x1.3x0.05) in base_link frame.
+  Eigen::Isometry3d root_t_ur = Eigen::Isometry3d::Identity();
+  root_t_ur.translation() = Eigen::Vector3d(0.0, -0.09, 1.02);
+  const Eigen::Isometry3d base_t_root =
+      MotionPlanningPipeline::ComputeBaseLinkTRoot(
+          root_t_ur, /*publish_robot_base_tf=*/true);
+  Eigen::Isometry3d top_pose = Eigen::Isometry3d::Identity();
+  top_pose.translation() = Eigen::Vector3d(0.0, 0.0, 2.10);
+  Eigen::Isometry3d table_pose = Eigen::Isometry3d::Identity();
+  table_pose.translation() = Eigen::Vector3d(0.0, 0.0, 1.00);
+  child_scene->getWorldNonConst()->addToObject(
+      "enclosure/base_link", base_t_root,
+      {std::make_shared<const shapes::Box>(1.6, 1.3, 0.05),
+       std::make_shared<const shapes::Box>(1.6, 1.3, 0.05)},
+      {top_pose, table_pose});
+
+  const std::vector<std::string> canonical = {
+      "shoulder_pan_joint", "shoulder_lift_joint", "elbow_joint",
+      "wrist_1_joint",      "wrist_2_joint",       "wrist_3_joint",
+  };
+  auto set_canonical = [&](RobotState& s, const std::vector<double>& q) {
+    s.setToDefaultValues();
+    for (std::size_t i = 0; i < canonical.size(); ++i) {
+      s.setJointPositions(canonical[i], &q[i]);
+    }
+    s.update();
+  };
+
+  // Home pose must stay collision-free with base_link unpadded above the table.
+  RobotState state(robot_model);
+  set_canonical(state, {0.0, -1.5708, -1.5708, -1.5708, 1.5708, 0.0});
+  EXPECT_TRUE(child_scene->isStateValid(state, "ur_manipulator"));
+
+  // Exact live failing configurations where gripper_finger2 hit enclosure top.
+  for (const std::vector<double>& ceiling_q : std::vector<std::vector<double>>{
+           {2.01267, -1.15755, -1.08505, 0.462094, 0.526601, -0.970018},
+           {2.98322, -1.13798, -0.0292872, 0.360339, 0.960684, -1.71619},
+       }) {
+    set_canonical(state, ceiling_q);
+    EXPECT_FALSE(child_scene->isStateValid(state, "ur_manipulator"));
+  }
+
+  // Non-positive or non-finite padding leaves all links unpadded.
+  for (double disabled_padding :
+       {0.0, -0.01, std::numeric_limits<double>::quiet_NaN(),
+        std::numeric_limits<double>::infinity()}) {
+    MotionPlanningPipelineConfig zero_cfg;
+    zero_cfg.robot_collision_padding_m = disabled_padding;
+    MotionPlanningPipeline unpadded_pipeline(/*node=*/nullptr,
+                                             /*planning_scene_client=*/nullptr,
+                                             /*scene_synchronizer=*/nullptr,
+                                             /*object_world_stub=*/nullptr,
+                                             zero_cfg, robot_model);
+    ASSERT_NE(unpadded_pipeline.GetBaseScene(), nullptr);
+    EXPECT_DOUBLE_EQ(
+        unpadded_pipeline.GetBaseScene()->getCollisionEnv()->getLinkPadding(
+            "hande_hande_finger_link_l"),
+        0.0);
+  }
+}
+
+TEST(MotionPlanningPipelineTest,
      ValidateTrajectoryJointLimitsEnforcesObjectWorldBounds) {
   JointTrajectory traj;
   traj.joint_names = {"shoulder_pan_joint", "wrist_3_joint"};

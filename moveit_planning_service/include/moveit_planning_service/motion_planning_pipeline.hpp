@@ -60,6 +60,10 @@ struct MotionPlanningPipelineConfig {
       "shoulder_pan_joint", "shoulder_lift_joint", "elbow_joint",
       "wrist_1_joint",      "wrist_2_joint",       "wrist_3_joint"};
   double ros_service_call_timeout_sec = 5.0;
+  // Uniform robot-vs-world collision padding (meters) applied to all non-root
+  // robot links so OMPL/Pilz keep margin from obstacles and enclosure walls
+  // without causing the mounted base_link to collide with the table.
+  double robot_collision_padding_m = 0.005;
 };
 
 struct CollisionAliasNames {
