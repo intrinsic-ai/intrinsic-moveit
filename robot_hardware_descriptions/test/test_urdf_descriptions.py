@@ -111,7 +111,7 @@ def test_xacro_renders_expected_links_joints_and_meshes(config_name: str):
 
 
 def test_omts_preserves_existing_offsets_and_ur5e_kinematics():
-    """OMTS URDF keeps existing flange (z=0.0), TCP (z=0.14), and UR5e dimensions."""
+    """OMTS URDF keeps 64 mm FT spacer flange offset, TCP (z=0.14), and UR5e dimensions."""
     _, root = _render_urdf('omts')
     joints = {j.attrib['name']: j for j in root.findall('joint')}
 
@@ -119,7 +119,7 @@ def test_omts_preserves_existing_offsets_and_ur5e_kinematics():
     assert elbow_xyz == pytest.approx([0.425, 0.0, 0.0])
 
     flange_xyz = _parse_floats(joints['flange_to_hande'].find('origin').attrib['xyz'])
-    assert flange_xyz == pytest.approx([0.0, 0.0, 0.0])
+    assert flange_xyz == pytest.approx([0.0, 0.0, 0.064])
 
     tcp_xyz = _parse_floats(
         joints['hande_attach_tool_frame'].find('origin').attrib['xyz']

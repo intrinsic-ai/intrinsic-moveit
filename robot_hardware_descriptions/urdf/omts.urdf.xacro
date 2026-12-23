@@ -58,9 +58,12 @@ limitations under the License.
     name="orbbec_camera"
     tf_prefix="orbbec_camera_"/>
 
-  <!-- UR5e flange -> Hand-E -->
+  <!--
+    UR5e flange -> Hand-E (64 mm Z offset matches the FT sensor + adapters in
+    intrinsic-omts configs/omts/ur_module.attachments.updates.pbtxt).
+  -->
   <joint name="flange_to_hande" type="fixed">
-    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <origin xyz="0 0 0.064" rpy="0 0 0"/>
     <parent link="flange"/>
     <child link="hande_hande_base_link"/>
   </joint>
