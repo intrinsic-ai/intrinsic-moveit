@@ -72,8 +72,6 @@ using RobotModelPtr = ::moveit::core::RobotModelPtr;
 using RobotState = moveit::core::RobotState;
 using JointModelGroup = moveit::core::JointModelGroup;
 using ObjectWorldService = intrinsic_proto::world::ObjectWorldService;
-using WorldObjectProto = intrinsic_proto::world::Object;
-using WorldObjectType = intrinsic_proto::world::ObjectType;
 using EigenQuaterniond = intrinsic::eigenmath::Quaterniond;
 using SingleThreadedExecutor = rclcpp::executors::SingleThreadedExecutor;
 
@@ -113,6 +111,24 @@ RobotModelPtr LoadCellRobotModel(const std::string& cell_name) {
 }
 
 RobotModelPtr LoadOmtsRobotModel() { return LoadCellRobotModel("omts"); }
+
+const std::vector<std::string>& OmtsCanonicalJointNames() {
+  static const auto* kJoints = new std::vector<std::string>{
+      "shoulder_pan_joint", "shoulder_lift_joint", "elbow_joint",
+      "wrist_1_joint",      "wrist_2_joint",       "wrist_3_joint",
+  };
+  return *kJoints;
+}
+
+void SetJointPositionsByName(RobotState& state,
+                             const std::vector<std::string>& joint_names,
+                             const std::vector<double>& values) {
+  state.setToDefaultValues();
+  for (std::size_t i = 0; i < joint_names.size(); ++i) {
+    state.setJointPositions(joint_names[i], &values[i]);
+  }
+  state.update();
+}
 
 // Fast in-memory 2-DOF arm for synthetic unit tests (no xacro invocation).
 // Collision box lives only on link2 at radius 0.5 m to avoid adjacent-link
@@ -207,20 +223,16 @@ TEST(MotionPlanningPipelineTest, ComputeBaseLinkTRootAppliesYawAndInverts) {
   const Eigen::Vector3d x_base =
       base_t_root * Eigen::Vector3d(1.0, -0.09, 1.02);
   EXPECT_EIGEN_NEAR(x_base, Eigen::Vector3d(-1.0, 0.0, 0.0), 1e-9);
-}
 
-TEST(MotionPlanningPipelineTest,
-     ComputeBaseLinkTRootWithoutRobotBaseTfOnlyInverts) {
-  Eigen::Isometry3d root_t_ur = Eigen::Isometry3d::Identity();
-  root_t_ur.translation() = Eigen::Vector3d(0.25, -0.5, 1.0);
-
-  const Eigen::Isometry3d base_t_root =
+  // Without robot_base_tf, ComputeBaseLinkTRoot only inverts root_t_ur.
+  Eigen::Isometry3d no_tf_root_t_ur = Eigen::Isometry3d::Identity();
+  no_tf_root_t_ur.translation() = Eigen::Vector3d(0.25, -0.5, 1.0);
+  const Eigen::Isometry3d no_tf_base_t_root =
       MotionPlanningPipeline::ComputeBaseLinkTRoot(
-          root_t_ur, /*publish_robot_base_tf=*/false);
-
-  EXPECT_EIGEN_NEAR(base_t_root, root_t_ur.inverse(), 1e-9);
-  const Eigen::Vector3d x_base = base_t_root * Eigen::Vector3d(1.25, -0.5, 1.0);
-  EXPECT_EIGEN_NEAR(x_base, Eigen::Vector3d(1.0, 0.0, 0.0), 1e-9);
+          no_tf_root_t_ur, /*publish_robot_base_tf=*/false);
+  EXPECT_EIGEN_NEAR(no_tf_base_t_root, no_tf_root_t_ur.inverse(), 1e-9);
+  EXPECT_EIGEN_NEAR(no_tf_base_t_root * Eigen::Vector3d(1.25, -0.5, 1.0),
+                    Eigen::Vector3d(1.0, 0.0, 0.0), 1e-9);
 }
 
 TEST(MotionPlanningPipelineTest, PoseMsgToIsometryDefaultsZeroQuatToIdentity) {
@@ -381,6 +393,29 @@ TEST(MotionPlanningPipelineTest,
   EXPECT_NEAR(out_traj.points[0].positions[0], 0.1, 1e-9);
   EXPECT_NEAR(out_traj.points[1].positions[0], 0.4, 1e-9);
   EXPECT_NEAR(out_traj.points[1].positions[5], 0.5, 1e-9);
+
+  // Final waypoint within epsilon_rad of s2 replaces s2 to preserve the exact
+  // final position without duplicating the waypoint.
+  moveit::core::RobotState s3(s0);
+  s3.setJointGroupPositions(
+      arm_jmg, std::vector<double>{0.4 + 5e-7, -1.2, 1.0, -1.1, 1.5, 0.5});
+  traj.addSuffixWayPoint(s3, 0.3);
+  JointTrajectory exact_final_out;
+  ASSERT_TRUE(MotionPlanningPipeline::ExtractCanonicalGeometricWaypoints(
+                  traj, canonical, exact_final_out, /*epsilon_rad=*/1e-6)
+                  .ok());
+  ASSERT_EQ(exact_final_out.points.size(), 2u);
+  EXPECT_NEAR(exact_final_out.points[1].positions[0], 0.4 + 5e-7, 1e-12);
+
+  // Empty canonical joint list fails and clears stale output.
+  JointTrajectory empty_canonical_out;
+  empty_canonical_out.joint_names = {"stale_joint"};
+  empty_canonical_out.points.push_back(stale_pt);
+  EXPECT_FALSE(MotionPlanningPipeline::ExtractCanonicalGeometricWaypoints(
+                   traj, {}, empty_canonical_out)
+                   .ok());
+  EXPECT_TRUE(empty_canonical_out.joint_names.empty());
+  EXPECT_TRUE(empty_canonical_out.points.empty());
 }
 
 TEST(MotionPlanningPipelineTest, RejectsPreCanceledGoalImmediately) {
@@ -601,53 +636,6 @@ TEST(MotionPlanningPipelineTest,
 }
 
 TEST(MotionPlanningPipelineTest,
-     ExtractCanonicalGeometricWaypointsKeepsExactFinalWaypointWhenClose) {
-  const auto robot_model = BuildSyntheticArmModel();
-  ASSERT_NE(robot_model, nullptr);
-  const auto* arm_jmg = robot_model->getJointModelGroup("arm");
-  ASSERT_NE(arm_jmg, nullptr);
-
-  const std::vector<std::string> canonical = {"base_link-link1-joint",
-                                              "link1-link2-joint"};
-  robot_trajectory::RobotTrajectory traj(robot_model, arm_jmg);
-
-  moveit::core::RobotState s0(robot_model);
-  s0.setToDefaultValues();
-  s0.setJointGroupPositions(arm_jmg, std::vector<double>{0.0, 0.0});
-  traj.addSuffixWayPoint(s0, 0.0);
-
-  moveit::core::RobotState s1(s0);
-  s1.setJointGroupPositions(arm_jmg, std::vector<double>{0.5, -0.2});
-  traj.addSuffixWayPoint(s1, 0.1);
-
-  // Final waypoint is within epsilon_rad of s1; it must replace s1 so the
-  // exact final position is preserved without duplicating the waypoint.
-  moveit::core::RobotState s2(s0);
-  s2.setJointGroupPositions(arm_jmg, std::vector<double>{0.5 + 5e-7, -0.2});
-  traj.addSuffixWayPoint(s2, 0.2);
-
-  JointTrajectory out_traj;
-  ASSERT_TRUE(MotionPlanningPipeline::ExtractCanonicalGeometricWaypoints(
-                  traj, canonical, out_traj, /*epsilon_rad=*/1e-6)
-                  .ok());
-  ASSERT_EQ(out_traj.points.size(), 2u);
-  EXPECT_NEAR(out_traj.points[0].positions[0], 0.0, 1e-12);
-  EXPECT_NEAR(out_traj.points[1].positions[0], 0.5 + 5e-7, 1e-12);
-  EXPECT_NEAR(out_traj.points[1].positions[1], -0.2, 1e-12);
-
-  JointTrajectory empty_canonical_out;
-  empty_canonical_out.joint_names = {"stale_joint"};
-  JointTrajectoryPoint stale_pt;
-  stale_pt.positions = {1.0};
-  empty_canonical_out.points.push_back(stale_pt);
-  EXPECT_FALSE(MotionPlanningPipeline::ExtractCanonicalGeometricWaypoints(
-                   traj, {}, empty_canonical_out)
-                   .ok());
-  EXPECT_TRUE(empty_canonical_out.joint_names.empty());
-  EXPECT_TRUE(empty_canonical_out.points.empty());
-}
-
-TEST(MotionPlanningPipelineTest,
      ApplyCollisionExclusionsAllowsPairwiseAcmCollisions) {
   const auto robot_model = BuildSyntheticArmModel();
   ASSERT_NE(robot_model, nullptr);
@@ -753,6 +741,25 @@ class FakeObjectWorldService final
   std::unordered_map<std::string, intrinsic::Pose3d> transforms;
   bool fail_obstacle_transform = false;
   bool saw_deadline_ = true;
+};
+
+struct ScopedFakeObjectWorldServer {
+  explicit ScopedFakeObjectWorldServer(FakeObjectWorldService& service) {
+    grpc::ServerBuilder builder;
+    builder.RegisterService(&service);
+    server = builder.BuildAndStart();
+    if (server) {
+      stub = ObjectWorldService::NewStub(
+          server->InProcessChannel(grpc::ChannelArguments()));
+    }
+  }
+  ~ScopedFakeObjectWorldServer() {
+    if (server) {
+      server->Shutdown();
+    }
+  }
+  std::unique_ptr<grpc::Server> server;
+  std::shared_ptr<MotionPlanningPipeline::ObjectWorldStub> stub;
 };
 
 intrinsic_proto::world::Object MakeRootObjectProto() {
@@ -861,13 +868,8 @@ TEST(MotionPlanningPipelineTest,
   fake_service.transforms["box-id"] =
       intrinsic::Pose3d(intrinsic::eigenmath::Vector3d(0.5, 0.0, 0.0));
 
-  grpc::ServerBuilder builder;
-  builder.RegisterService(&fake_service);
-  auto server = builder.BuildAndStart();
-  ASSERT_NE(server, nullptr);
-  auto channel = server->InProcessChannel(grpc::ChannelArguments());
-  std::shared_ptr<MotionPlanningPipeline::ObjectWorldStub> stub =
-      intrinsic_proto::world::ObjectWorldService::NewStub(channel);
+  ScopedFakeObjectWorldServer ow_server(fake_service);
+  ASSERT_NE(ow_server.server, nullptr);
 
   auto node = std::make_shared<rclcpp::Node>("motion_pipeline_ow_test");
   MotionPlanningPipelineConfig cfg;
@@ -878,8 +880,8 @@ TEST(MotionPlanningPipelineTest,
   cfg.default_robot_object_name = "synthetic_robot";
   cfg.canonical_joint_names = {"base_link-link1-joint", "link1-link2-joint"};
   MotionPlanningPipeline pipeline(node, /*planning_scene_client=*/nullptr,
-                                  /*scene_synchronizer=*/nullptr, stub, cfg,
-                                  robot_model);
+                                  /*scene_synchronizer=*/nullptr,
+                                  ow_server.stub, cfg, robot_model);
 
   MotionPlanningPipeline::PlanMotionAction::Goal goal;
   goal.group_name = "arm";
@@ -935,8 +937,6 @@ TEST(MotionPlanningPipelineTest,
     EXPECT_EQ(result.error_code.val, MoveItErrorCodes::FAILURE);
     EXPECT_NE(result.error_message.find("non-finite"), std::string::npos);
   }
-
-  server->Shutdown();
 }
 
 moveit::core::RobotModelPtr BuildCartesian4DofTestModel(
@@ -1122,13 +1122,8 @@ TEST(MotionPlanningPipelineTest,
   fake_service.transforms["robot-id"] =
       intrinsic::Pose3d(yaw_180, intrinsic::eigenmath::Vector3d(1.0, 2.0, 0.0));
 
-  grpc::ServerBuilder builder;
-  builder.RegisterService(&fake_service);
-  auto server = builder.BuildAndStart();
-  ASSERT_NE(server, nullptr);
-  auto channel = server->InProcessChannel(grpc::ChannelArguments());
-  std::shared_ptr<MotionPlanningPipeline::ObjectWorldStub> stub =
-      intrinsic_proto::world::ObjectWorldService::NewStub(channel);
+  ScopedFakeObjectWorldServer ow_server(fake_service);
+  ASSERT_NE(ow_server.server, nullptr);
 
   auto node = std::make_shared<rclcpp::Node>("motion_pipeline_cart_test");
   MotionPlanningPipelineConfig cfg;
@@ -1139,8 +1134,8 @@ TEST(MotionPlanningPipelineTest,
   cfg.default_robot_object_name = "synthetic_robot";
   cfg.canonical_joint_names = {"jx", "jy", "jz", "jrz"};
   MotionPlanningPipeline pipeline(node, /*planning_scene_client=*/nullptr,
-                                  /*scene_synchronizer=*/nullptr, stub, cfg,
-                                  robot_model);
+                                  /*scene_synchronizer=*/nullptr,
+                                  ow_server.stub, cfg, robot_model);
 
   // 1. Unsupported planning_pipeline for MOTION_TYPE_LINEAR ->
   // INVALID_GOAL_CONSTRAINTS.
@@ -1261,8 +1256,6 @@ TEST(MotionPlanningPipelineTest,
     EXPECT_NEAR(result.trajectory.points.back().positions[1], 0.0, 1e-4);
     EXPECT_NEAR(result.trajectory.points.back().positions[2], 0.0, 1e-4);
   }
-
-  server->Shutdown();
 }
 
 TEST(MotionPlanningPipelineTest,
@@ -1274,19 +1267,6 @@ TEST(MotionPlanningPipelineTest,
   ASSERT_NE(arm_jmg, nullptr);
 
   planning_scene::PlanningScene scene(robot_model);
-  const std::vector<std::string> canonical = {
-      "shoulder_pan_joint", "shoulder_lift_joint", "elbow_joint",
-      "wrist_1_joint",      "wrist_2_joint",       "wrist_3_joint",
-  };
-  const auto set_canonical = [&](RobotState& state,
-                                 const std::vector<double>& q) {
-    state.setToDefaultValues();
-    for (std::size_t i = 0; i < canonical.size(); ++i) {
-      state.setJointPositions(canonical[i], &q[i]);
-    }
-    state.update();
-  };
-
   RobotState state(robot_model);
   // Home, ready, and OMTS initial operating poses must stay collision-free.
   for (const std::vector<double>& safe_q : std::vector<std::vector<double>>{
@@ -1294,13 +1274,14 @@ TEST(MotionPlanningPipelineTest,
            {-0.1597, -1.3542, -1.6648, -1.6933, 1.571, 1.411},
            {1.543918, -2.356140, 1.667639, -0.587754, -1.437866, -2.425851},
        }) {
-    set_canonical(state, safe_q);
+    SetJointPositionsByName(state, OmtsCanonicalJointNames(), safe_q);
     EXPECT_TRUE(scene.isStateValid(state, "ur_manipulator"));
   }
 
   // Exact live failure configuration where forearm_link hit camera_mount.
-  set_canonical(state,
-                {2.12839, -1.61604, 0.837161, 0.531981, -1.10172, -1.41698});
+  SetJointPositionsByName(
+      state, OmtsCanonicalJointNames(),
+      {2.12839, -1.61604, 0.837161, 0.531981, -1.10172, -1.41698});
   EXPECT_FALSE(scene.isStateValid(state, "ur_manipulator"));
   collision_detection::CollisionResult::ContactMap contacts;
   scene.getCollidingPairs(contacts, state, "ur_manipulator");
@@ -1365,21 +1346,10 @@ TEST(MotionPlanningPipelineTest,
        std::make_shared<const shapes::Box>(1.6, 1.3, 0.05)},
       {top_pose, table_pose});
 
-  const std::vector<std::string> canonical = {
-      "shoulder_pan_joint", "shoulder_lift_joint", "elbow_joint",
-      "wrist_1_joint",      "wrist_2_joint",       "wrist_3_joint",
-  };
-  auto set_canonical = [&](RobotState& s, const std::vector<double>& q) {
-    s.setToDefaultValues();
-    for (std::size_t i = 0; i < canonical.size(); ++i) {
-      s.setJointPositions(canonical[i], &q[i]);
-    }
-    s.update();
-  };
-
   // Home pose must stay collision-free with base_link unpadded above the table.
   RobotState state(robot_model);
-  set_canonical(state, {0.0, -1.5708, -1.5708, -1.5708, 1.5708, 0.0});
+  SetJointPositionsByName(state, OmtsCanonicalJointNames(),
+                          {0.0, -1.5708, -1.5708, -1.5708, 1.5708, 0.0});
   EXPECT_TRUE(child_scene->isStateValid(state, "ur_manipulator"));
 
   // Exact live failing configurations where gripper_finger2 hit enclosure top.
@@ -1387,7 +1357,7 @@ TEST(MotionPlanningPipelineTest,
            {2.01267, -1.15755, -1.08505, 0.462094, 0.526601, -0.970018},
            {2.98322, -1.13798, -0.0292872, 0.360339, 0.960684, -1.71619},
        }) {
-    set_canonical(state, ceiling_q);
+    SetJointPositionsByName(state, OmtsCanonicalJointNames(), ceiling_q);
     EXPECT_FALSE(child_scene->isStateValid(state, "ur_manipulator"));
   }
 
@@ -1552,13 +1522,8 @@ TEST(MotionPlanningPipelineTest,
   fake_service.objects = {fake_service.root_obj, fake_service.robot_obj};
   fake_service.transforms["robot-id"] = intrinsic::Pose3d::Identity();
 
-  grpc::ServerBuilder builder;
-  builder.RegisterService(&fake_service);
-  auto server = builder.BuildAndStart();
-  ASSERT_NE(server, nullptr);
-  auto channel = server->InProcessChannel(grpc::ChannelArguments());
-  std::shared_ptr<MotionPlanningPipeline::ObjectWorldStub> stub =
-      ObjectWorldService::NewStub(channel);
+  ScopedFakeObjectWorldServer ow_server(fake_service);
+  ASSERT_NE(ow_server.server, nullptr);
 
   auto node = std::make_shared<rclcpp::Node>("motion_pipeline_world_lim_test");
   MotionPlanningPipelineConfig cfg;
@@ -1571,7 +1536,7 @@ TEST(MotionPlanningPipelineTest,
 
   MotionPlanningPipeline pipeline(node, /*planning_scene_client=*/nullptr,
                                   /*scene_synchronizer=*/nullptr,
-                                  std::move(stub), cfg, robot_model);
+                                  ow_server.stub, cfg, robot_model);
 
   // 1. Cartesian linear path crossing jx=0.54 > 0.50 fails with
   // GOAL_STATE_INVALID and clears result.trajectory.
@@ -1706,8 +1671,6 @@ TEST(MotionPlanningPipelineTest,
         << "msg=" << result.error_message;
     EXPECT_FALSE(result.error_message.empty());
   }
-
-  server->Shutdown();
 }
 
 TEST(MotionPlanningPipelineTest,
@@ -1720,12 +1683,7 @@ TEST(MotionPlanningPipelineTest,
 
   planning_scene::PlanningScene scene(robot_model);
   const auto set_joints = [&](const std::vector<double>& q) {
-    auto& state = scene.getCurrentStateNonConst();
-    state.setToDefaultValues();
-    for (std::size_t i = 0; i < joints.size(); ++i) {
-      state.setJointPositions(joints[i], &q[i]);
-    }
-    state.update();
+    SetJointPositionsByName(scene.getCurrentStateNonConst(), joints, q);
   };
 
   // Lower-bound noise within 1e-4 rad clamps onto lo.
@@ -1797,13 +1755,8 @@ TEST(MotionPlanningPipelineTest,
   fake_service.objects = {fake_service.root_obj, fake_service.robot_obj};
   fake_service.transforms["robot-id"] = intrinsic::Pose3d::Identity();
 
-  grpc::ServerBuilder builder;
-  builder.RegisterService(&fake_service);
-  auto server = builder.BuildAndStart();
-  ASSERT_NE(server, nullptr);
-  auto channel = server->InProcessChannel(grpc::ChannelArguments());
-  std::shared_ptr<MotionPlanningPipeline::ObjectWorldStub> stub =
-      ObjectWorldService::NewStub(channel);
+  ScopedFakeObjectWorldServer ow_server(fake_service);
+  ASSERT_NE(ow_server.server, nullptr);
 
   const std::string topic = "/test_display_planned_path";
   auto node = std::make_shared<rclcpp::Node>("motion_pipeline_display_test");
@@ -1835,8 +1788,8 @@ TEST(MotionPlanningPipelineTest,
   cfg.canonical_joint_names = {"jx", "jy", "jz", "jrz"};
   cfg.display_planned_path_topic = topic;
   MotionPlanningPipeline pipeline(node, /*planning_scene_client=*/nullptr,
-                                  /*scene_synchronizer=*/nullptr, stub, cfg,
-                                  robot_model);
+                                  /*scene_synchronizer=*/nullptr,
+                                  ow_server.stub, cfg, robot_model);
 
   // Empty display_planned_path_topic disables publisher creation cleanly.
   {
@@ -1844,7 +1797,7 @@ TEST(MotionPlanningPipelineTest,
     quiet_cfg.display_planned_path_topic.clear();
     MotionPlanningPipeline quiet_pipeline(
         node, /*planning_scene_client=*/nullptr,
-        /*scene_synchronizer=*/nullptr, stub, quiet_cfg, robot_model);
+        /*scene_synchronizer=*/nullptr, ow_server.stub, quiet_cfg, robot_model);
     EXPECT_EQ(node->count_publishers(topic), 1u);
   }
 
@@ -1935,28 +1888,9 @@ TEST(MotionPlanningPipelineTest,
   // 4. Partial Cartesian interpolation blocked by an obstacle reports the
   // exact colliding link pair.
   {
-    WorldObjectProto wall;
-    wall.set_id("wall-id");
-    wall.set_name("blocker_wall");
-    wall.set_type(WorldObjectType::PHYSICAL_OBJECT);
-    wall.mutable_parent()->set_id("root-id");
-    auto& entity = (*wall.mutable_entities())["wall-body-id"];
-    entity.set_id("wall-body-id");
-    entity.set_name("body");
-    auto& geom_set = (*entity.mutable_geometry_component()
-                           ->mutable_named_geometries())["Intrinsic_Collision"];
-    auto& named = (*geom_set.mutable_named_geometries())["box"];
-    auto* prim = named.mutable_geometry()
-                     ->mutable_inline_geometry_data()
-                     ->mutable_exact_geometry()
-                     ->mutable_primitive_set()
-                     ->add_primitives();
-    prim->mutable_shape()->mutable_box()->mutable_size()->set_x(0.06);
-    prim->mutable_shape()->mutable_box()->mutable_size()->set_y(0.20);
-    prim->mutable_shape()->mutable_box()->mutable_size()->set_z(0.20);
-
-    fake_service.objects = {fake_service.root_obj, fake_service.robot_obj,
-                            wall};
+    fake_service.objects = {
+        fake_service.root_obj, fake_service.robot_obj,
+        MakeBoxObstacleProto("wall-id", "blocker_wall", 0.06, 0.20, 0.20)};
     fake_service.transforms["wall-id"] =
         intrinsic::Pose3d(EigenQuaterniond::Identity(),
                           intrinsic::eigenmath::Vector3d(0.50, 0.0, 0.0));
@@ -1973,7 +1907,6 @@ TEST(MotionPlanningPipelineTest,
   }
 
   exec.remove_node(node);
-  server->Shutdown();
 }
 
 }  // namespace

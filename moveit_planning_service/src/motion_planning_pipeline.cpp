@@ -297,24 +297,13 @@ absl::Status ApplyResponseAdapters(
   return absl::OkStatus();
 }
 
-double MaxStateJointDelta(const moveit::core::RobotState& state_a,
-                          const moveit::core::RobotState& state_b,
-                          const std::vector<int>& var_indices) {
-  double max_delta = 0.0;
-  for (int idx : var_indices) {
-    max_delta = std::max(max_delta, std::abs(state_b.getVariablePosition(idx) -
-                                             state_a.getVariablePosition(idx)));
-  }
-  return max_delta;
-}
-
 absl::Status ValidateCartesianJointJumps(
     const std::vector<moveit::core::RobotStatePtr>& traj_states,
     const std::vector<int>& var_indices, double max_joint_jump_rad,
     int32_t& out_moveit_code) {
   for (std::size_t i = 0; i + 1 < traj_states.size(); ++i) {
-    const double max_delta =
-        MaxStateJointDelta(*traj_states[i], *traj_states[i + 1], var_indices);
+    const double max_delta = MotionPlanningPipeline::MaxStateJointDelta(
+        *traj_states[i], *traj_states[i + 1], var_indices);
     if (max_delta > max_joint_jump_rad) {
       out_moveit_code = MoveItErrorCodes::PLANNING_FAILED;
       return absl::InternalError(absl::StrFormat(

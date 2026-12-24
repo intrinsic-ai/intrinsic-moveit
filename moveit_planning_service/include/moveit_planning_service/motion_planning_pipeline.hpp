@@ -232,11 +232,14 @@ class MotionPlanningPipeline {
   static geometry_msgs::msg::Pose IsometryToPoseMsg(
       const Eigen::Isometry3d& iso);
 
+  static double MaxStateJointDelta(const moveit::core::RobotState& state_a,
+                                   const moveit::core::RobotState& state_b,
+                                   const std::vector<int>& var_indices);
+
  private:
   struct SceneBuildResult {
     planning_scene::PlanningScenePtr scene;
     Eigen::Isometry3d base_link_t_root = Eigen::Isometry3d::Identity();
-    std::vector<double> world_start_joints;
     WorldJointPositionLimits world_joint_limits;
     // Maps ObjectWorld object IDs -> short_name and entity IDs -> scene IDs.
     std::unordered_map<std::string, std::string> id_to_scene_names;

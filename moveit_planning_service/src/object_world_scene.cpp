@@ -63,17 +63,6 @@ namespace {
 constexpr auto kObjectWorldRpcTimeout = std::chrono::seconds(10);
 constexpr double kDefaultDenseValidationStepRad = 0.02;
 
-double MaxStateJointDelta(const moveit::core::RobotState& state_a,
-                          const moveit::core::RobotState& state_b,
-                          const std::vector<int>& var_indices) {
-  double max_delta = 0.0;
-  for (int idx : var_indices) {
-    max_delta = std::max(max_delta, std::abs(state_b.getVariablePosition(idx) -
-                                             state_a.getVariablePosition(idx)));
-  }
-  return max_delta;
-}
-
 absl::Status ValidateTrajectorySegment(
     const planning_scene::PlanningScene& scene,
     const moveit::core::RobotState& wp_a, const moveit::core::RobotState& wp_b,
@@ -84,8 +73,8 @@ absl::Status ValidateTrajectorySegment(
         format_pairs,
     int32_t& out_moveit_code) {
   const std::string& group_name = arm_jmg->getName();
-  const double max_delta =
-      MaxStateJointDelta(wp_a, wp_b, arm_jmg->getVariableIndexList());
+  const double max_delta = MotionPlanningPipeline::MaxStateJointDelta(
+      wp_a, wp_b, arm_jmg->getVariableIndexList());
   const std::size_t substeps = std::max<std::size_t>(
       1, static_cast<std::size_t>(std::ceil(max_delta / step_rad)));
   for (std::size_t s = 1; s <= substeps; ++s) {
@@ -768,6 +757,18 @@ geometry_msgs::msg::Pose MotionPlanningPipeline::IsometryToPoseMsg(
   return pose;
 }
 
+double MotionPlanningPipeline::MaxStateJointDelta(
+    const moveit::core::RobotState& state_a,
+    const moveit::core::RobotState& state_b,
+    const std::vector<int>& var_indices) {
+  double max_delta = 0.0;
+  for (int idx : var_indices) {
+    max_delta = std::max(max_delta, std::abs(state_b.getVariablePosition(idx) -
+                                             state_a.getVariablePosition(idx)));
+  }
+  return max_delta;
+}
+
 std::string MotionPlanningPipeline::FormatCollidingPairs(
     const planning_scene::PlanningScene& scene,
     const moveit::core::RobotState& state, const std::string& group_name) {
@@ -967,8 +968,8 @@ absl::Status MotionPlanningPipeline::PopulateSceneFromObjectWorld(
   // 2. Capture start joint positions, application limits, and apply start
   // state before attaching objects.
   const intrinsic::eigenmath::VectorXd world_q = robot_ko_or->JointPositions();
-  out.world_start_joints.assign(world_q.data(),
-                                world_q.data() + world_q.size());
+  std::vector<double> world_start_joints(world_q.data(),
+                                         world_q.data() + world_q.size());
   auto limits_or = ExtractWorldApplicationLimits(
       *robot_ko_or, config_.canonical_joint_names.size());
   if (!limits_or.ok()) {
@@ -976,7 +977,7 @@ absl::Status MotionPlanningPipeline::PopulateSceneFromObjectWorld(
   }
   out.world_joint_limits = std::move(*limits_or);
   const auto& start_vec = goal.start_joint_positions.empty()
-                              ? out.world_start_joints
+                              ? world_start_joints
                               : goal.start_joint_positions;
   const absl::Status start_status = ApplyStartJointPositions(
       robot_model, config_.canonical_joint_names, start_vec, *out.scene);

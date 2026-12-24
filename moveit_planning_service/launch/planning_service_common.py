@@ -127,7 +127,6 @@ def generate_robot_service_launch_description(
         motion_ompl_config["ur_manipulator"] = {
             "longest_valid_segment_fraction": 0.0005
         }
-    motion_ompl_config["display_contacts_topic"] = ""
     moveit_dict["motion_ompl"] = motion_ompl_config
 
     planning_params = [
