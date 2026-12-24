@@ -48,7 +48,7 @@ struct RobotConfigTestCase {
 };
 
 const std::array<RobotConfigTestCase, 2> kMultiCellTestCases = {{
-    {"omts", 0.14, 0.425, 3.1415927},
+    {"omts", 0.204, 0.425, 3.1415927},
     {"lab_bb_01", 0.128, 0.24355, 6.2831853},
 }};
 

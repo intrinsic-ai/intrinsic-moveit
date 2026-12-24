@@ -51,6 +51,7 @@ REQUIRED_LINKS = {
     'hande_hande_finger_link_r',
     'orbbec_camera_link',
     'orbbec_camera_mesh_centroid_frame',
+    'camera_mount_link',
 }
 
 REQUIRED_JOINTS = {
@@ -64,6 +65,7 @@ REQUIRED_JOINTS = {
     'hande_right_finger_joint',
     'flange_to_hande',
     'flange_to_orbbec_camera',
+    'flange_to_camera_mount',
 }
 
 
@@ -108,8 +110,67 @@ def test_xacro_renders_expected_links_joints_and_meshes(config_name: str):
         assert mesh_file.stat().st_size > 0, f'Empty mesh file: {mesh_file}'
 
 
+@pytest.mark.parametrize('config_name', ['omts', 'lab_bb_01'])
+def test_hande_finger_box_colliders(config_name: str):
+    """Hand-E finger links use the four patched primitive box colliders."""
+    _, root = _render_urdf(config_name)
+    links_by_name = {el.attrib['name']: el for el in root.findall('link')}
+    expected_by_link = {
+        'hande_hande_finger_link_l': {
+            'collision_finger_tip': (
+                [0.028, 0.0, 0.1455],
+                [0.008, 0.021, 0.023],
+            ),
+            'collision_finger_stem': (
+                [0.0309, 0.0, 0.12275],
+                [0.0098, 0.021, 0.0225],
+            ),
+            'collision_finger_mount': (
+                [0.027075, -0.014625, 0.115],
+                [0.01745, 0.00825, 0.007],
+            ),
+            'collision_rack': (
+                [0.013949, -0.01425, 0.1033],
+                [0.005967, 0.043104, 0.0164],
+            ),
+        },
+        'hande_hande_finger_link_r': {
+            'collision_finger_tip': (
+                [-0.028, 0.0, 0.1455],
+                [0.008, 0.021, 0.023],
+            ),
+            'collision_finger_stem': (
+                [-0.0309, 0.0, 0.12275],
+                [0.0098, 0.021, 0.0225],
+            ),
+            'collision_finger_mount': (
+                [-0.027075, 0.014625, 0.115],
+                [0.01745, 0.00825, 0.007],
+            ),
+            'collision_rack': (
+                [-0.014107, 0.01425, 0.1033],
+                [0.005967, 0.04339, 0.0164],
+            ),
+        },
+    }
+    for finger_link, expected_colliders in expected_by_link.items():
+        colliders = {
+            c.attrib['name']: c
+            for c in links_by_name[finger_link].findall('collision')
+        }
+        assert set(colliders) == set(expected_colliders)
+        for name, (expected_xyz, expected_size) in expected_colliders.items():
+            collider = colliders[name]
+            assert _parse_floats(
+                collider.find('origin').attrib['xyz']
+            ) == pytest.approx(expected_xyz)
+            assert _parse_floats(
+                collider.find('geometry/box').attrib['size']
+            ) == pytest.approx(expected_size)
+
+
 def test_omts_preserves_existing_offsets_and_ur5e_kinematics():
-    """OMTS URDF keeps existing flange (z=0.0), TCP (z=0.14), and UR5e dimensions."""
+    """OMTS URDF keeps 64 mm FT spacer flange offset, TCP (z=0.14), and UR5e dimensions."""
     _, root = _render_urdf('omts')
     joints = {j.attrib['name']: j for j in root.findall('joint')}
 
@@ -117,12 +178,43 @@ def test_omts_preserves_existing_offsets_and_ur5e_kinematics():
     assert elbow_xyz == pytest.approx([0.425, 0.0, 0.0])
 
     flange_xyz = _parse_floats(joints['flange_to_hande'].find('origin').attrib['xyz'])
-    assert flange_xyz == pytest.approx([0.0, 0.0, 0.0])
+    assert flange_xyz == pytest.approx([0.0, 0.0, 0.064])
 
     tcp_xyz = _parse_floats(
         joints['hande_attach_tool_frame'].find('origin').attrib['xyz']
     )
     assert tcp_xyz == pytest.approx([0.0, 0.0, 0.14])
+
+    mount_origin = joints['flange_to_camera_mount'].find('origin')
+    assert _parse_floats(mount_origin.attrib['xyz']) == pytest.approx(
+        [0.0, 0.0, 0.0]
+    )
+    assert _parse_floats(mount_origin.attrib['rpy']) == pytest.approx(
+        [0.0, 0.0, math.pi], abs=1e-6
+    )
+    links = {link.attrib['name']: link for link in root.findall('link')}
+    mount_collisions = {
+        c.attrib['name']: c
+        for c in links['camera_mount_link'].findall('collision')
+    }
+    assert set(mount_collisions) == {'cylinder_collision', 'box_collision'}
+    cyl = mount_collisions['cylinder_collision']
+    assert _parse_floats(cyl.find('origin').attrib['xyz']) == pytest.approx(
+        [0.0, 0.0, 0.032]
+    )
+    assert float(cyl.find('geometry/cylinder').attrib['radius']) == (
+        pytest.approx(0.06)
+    )
+    assert float(cyl.find('geometry/cylinder').attrib['length']) == (
+        pytest.approx(0.064)
+    )
+    box = mount_collisions['box_collision']
+    assert _parse_floats(box.find('origin').attrib['xyz']) == pytest.approx(
+        [0.0, -0.09, 0.04]
+    )
+    assert _parse_floats(box.find('geometry/box').attrib['size']) == (
+        pytest.approx([0.12, 0.06, 0.10])
+    )
 
 
 def test_lab_bb_01_matches_intrinsic_omts_ur3e_and_wrist_3_bounds():
@@ -166,6 +258,48 @@ def test_lab_bb_01_matches_intrinsic_omts_ur3e_and_wrist_3_bounds():
     )
     assert cam_rpy == pytest.approx(
         [0.00361469, 0.00089883, -0.00419457], abs=1e-6
+    )
+
+    mount_origin = joints['flange_to_camera_mount'].find('origin')
+    assert _parse_floats(mount_origin.attrib['xyz']) == pytest.approx(
+        [0.0, 0.0, 0.0]
+    )
+    assert _parse_floats(mount_origin.attrib['rpy']) == pytest.approx(
+        [0.0, 0.0, 0.0], abs=1e-6
+    )
+    links = {link.attrib['name']: link for link in root.findall('link')}
+    mount_collisions = {
+        c.attrib['name']: c
+        for c in links['camera_mount_link'].findall('collision')
+    }
+    assert set(mount_collisions) == {
+        'flange_disc_collision',
+        'arm_collision',
+        'camera_ear_collision',
+    }
+    disc = mount_collisions['flange_disc_collision']
+    assert _parse_floats(disc.find('origin').attrib['xyz']) == pytest.approx(
+        [0.0, 0.0, 0.0075]
+    )
+    assert float(disc.find('geometry/cylinder').attrib['radius']) == (
+        pytest.approx(0.0315)
+    )
+    assert float(disc.find('geometry/cylinder').attrib['length']) == (
+        pytest.approx(0.015)
+    )
+    arm = mount_collisions['arm_collision']
+    assert _parse_floats(arm.find('origin').attrib['xyz']) == pytest.approx(
+        [0.0, -0.036, 0.005]
+    )
+    assert _parse_floats(arm.find('geometry/box').attrib['size']) == (
+        pytest.approx([0.036, 0.026, 0.010])
+    )
+    ear = mount_collisions['camera_ear_collision']
+    assert _parse_floats(ear.find('origin').attrib['xyz']) == pytest.approx(
+        [0.0, -0.0515, 0.010]
+    )
+    assert _parse_floats(ear.find('geometry/box').attrib['size']) == (
+        pytest.approx([0.095, 0.005, 0.020])
     )
 
 

@@ -127,7 +127,7 @@ if [ -f "/opt/service_workspace/install/setup.bash" ]; then
 fi
 export RMW_IMPLEMENTATION=rmw_zenoh_cpp
 export ROS_HOME=/tmp
-export ZENOH_CONFIG_OVERRIDE='connect/endpoints=["tcp/zenoh-router.app-intrinsic-base.svc.cluster.local:7447"]'
+export ZENOH_CONFIG_OVERRIDE="\${ZENOH_CONFIG_OVERRIDE:-connect/endpoints=[\"tcp/zenoh-router.app-intrinsic-base.svc.cluster.local:7447\"]}"
 export LD_LIBRARY_PATH="/opt/service_workspace/install/lib:/opt/service_workspace/install/lib/${SKILL_PACKAGE}:\$LD_LIBRARY_PATH"
 exec ros2 run "${SKILL_PACKAGE}" "${SKILL_EXECUTABLE_NAME}" "\$@"
 EOF

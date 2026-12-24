@@ -23,9 +23,9 @@
 #include "absl/strings/str_format.h"
 #include "moveit_msgs/msg/move_it_error_codes.hpp"
 #include "moveit_msgs/msg/planning_scene_components.hpp"
-#include "moveit_msgs/srv/get_motion_plan.hpp"
 #include "moveit_msgs/srv/get_planning_scene.hpp"
 #include "moveit_planning_interfaces/action/plan_grasps.hpp"
+#include "moveit_planning_interfaces/action/plan_motion.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "rclcpp_action/rclcpp_action.hpp"
 #include "std_srvs/srv/trigger.hpp"
@@ -39,7 +39,7 @@ namespace {
 constexpr char const* kGetPlanningSceneTopic = "/get_planning_scene";
 constexpr char const* kSyncCollisionObjectsTopic =
     "/moveit_planning_node/sync_collision_objects";
-constexpr char const* kMotionPlanTopic = "motion_planning/get_motion_plan";
+constexpr char const* kMotionPlanTopic = "motion_planning/plan_motion";
 constexpr char const* kGraspPlanTopic = "grasp_planning/plan_grasps";
 
 }  // namespace
@@ -69,8 +69,8 @@ MoveItStatusClient::MoveItStatusClient(const rclcpp::NodeOptions& options)
       kGetPlanningSceneTopic);
   bridge_client_ =
       this->create_client<std_srvs::srv::Trigger>(kSyncCollisionObjectsTopic);
-  motion_plan_client_ =
-      this->create_client<moveit_msgs::srv::GetMotionPlan>(kMotionPlanTopic);
+  motion_plan_client_ = rclcpp_action::create_client<
+      moveit_planning_interfaces::action::PlanMotion>(this, kMotionPlanTopic);
   grasp_plan_client_ = rclcpp_action::create_client<
       moveit_planning_interfaces::action::PlanGrasps>(this, kGraspPlanTopic);
 
@@ -182,13 +182,13 @@ SubsystemHealthReport MoveItStatusClient::check_health() {
   }
 
   // 2. Verify moveit_planning_node endpoints exist
-  if (!motion_plan_client_->service_is_ready() ||
+  if (!motion_plan_client_->action_server_is_ready() ||
       !grasp_plan_client_->action_server_is_ready()) {
     report.healthy = false;
     report.title = "Planning Service Node Offline";
     report.message =
-        "The moveit_planning_node endpoints "
-        "('motion_planning/get_motion_plan', "
+        "The moveit_planning_node action servers "
+        "('motion_planning/plan_motion', "
         "'grasp_planning/plan_grasps') are not registered.";
     report.instructions =
         "Ensure moveit_planning_node is running and has "

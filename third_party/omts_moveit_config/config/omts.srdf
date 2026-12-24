@@ -57,6 +57,16 @@ POSSIBILITY OF SUCH DAMAGE.
         <link name="hande_hande_finger_link_l"/>
         <link name="hande_hande_finger_link_r"/>
     </group>
+    <group name="gripper">
+        <group name="hand"/>
+    </group>
+    <group name="camera_mount">
+        <link name="camera_mount_link"/>
+    </group>
+    <group name="orbbec_camera">
+        <link name="orbbec_camera_link"/>
+        <link name="orbbec_camera_mesh_centroid_frame"/>
+    </group>
     <group_state name="open" group="hand">
         <joint name="hande_left_finger_joint" value="-0.001"/>
     </group_state>
@@ -83,6 +93,14 @@ POSSIBILITY OF SUCH DAMAGE.
     <end_effector name="hand" parent_link="flange" group="hand" parent_group="ur_manipulator"/>
     <!--DISABLE COLLISIONS: By default it is assumed that any link of the robot could potentially come into collision with any other link in the robot. This tag disables collision checking between a specified pair of links. -->
     <disable_collisions link1="base_link" link2="shoulder_link" reason="Adjacent"/>
+    <disable_collisions link1="camera_mount_link" link2="hande_hande_base_link" reason="Adjacent"/>
+    <disable_collisions link1="camera_mount_link" link2="hande_hande_finger_link_l" reason="Never"/>
+    <disable_collisions link1="camera_mount_link" link2="hande_hande_finger_link_r" reason="Never"/>
+    <disable_collisions link1="camera_mount_link" link2="orbbec_camera_link" reason="Adjacent"/>
+    <disable_collisions link1="camera_mount_link" link2="orbbec_camera_mesh_centroid_frame" reason="Adjacent"/>
+    <disable_collisions link1="camera_mount_link" link2="wrist_1_link" reason="Never"/>
+    <disable_collisions link1="camera_mount_link" link2="wrist_2_link" reason="Never"/>
+    <disable_collisions link1="camera_mount_link" link2="wrist_3_link" reason="Adjacent"/>
     <disable_collisions link1="orbbec_camera_link" link2="hande_hande_base_link" reason="Adjacent"/>
     <disable_collisions link1="orbbec_camera_link" link2="hande_hande_finger_link_l" reason="Never"/>
     <disable_collisions link1="orbbec_camera_link" link2="hande_hande_finger_link_r" reason="Never"/>
