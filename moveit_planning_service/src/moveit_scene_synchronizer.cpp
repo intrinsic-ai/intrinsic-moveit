@@ -509,16 +509,16 @@ absl::Status MoveitSceneSynchronizer::Data::FetchAndSynchronizeCollisionObjects(
             }
 
             if (!has_shape) {
-              const absl::StatusOr<shapes::ShapeConstPtr> shape_or =
+              const absl::StatusOr<shapes::ShapeConstPtr> shape =
                   getOrFetchCollisionShape(geo_ref.exact_geometry_ref(),
                                            geo_ref.renderable_ref());
-              if (!shape_or.ok()) {
+              if (!shape.ok()) {
                 LOG(ERROR) << "Unable to fetch collision mesh for "
-                           << tf_frame_name << ": " << shape_or.status();
+                           << tf_frame_name << ": " << shape.status();
                 continue;
               }
               absl::MutexLock lock(&mutex_);
-              renderables_collision_.emplace(collision_mesh_id, *shape_or);
+              renderables_collision_.emplace(collision_mesh_id, *shape);
             }
 
             {
