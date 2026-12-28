@@ -40,13 +40,16 @@ find_package(std_srvs REQUIRED)
 find_package(moveit_msgs REQUIRED)
 find_package(moveit_planning_interfaces REQUIRED)
 find_package(moveit_core REQUIRED)
+find_package(moveit_ros_planning REQUIRED)
 find_package(moveit_ros_planning_interface REQUIRED)
 find_package(moveit_task_constructor_core REQUIRED)
+find_package(pluginlib REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(tf2_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(shape_msgs REQUIRED)
+find_package(trajectory_msgs REQUIRED)
 find_package(geometric_shapes REQUIRED)
 find_package(flowstate_ros_bridge REQUIRED)
 find_package(Eigen3 REQUIRED)
@@ -247,6 +250,44 @@ if(BUILD_TESTING)
     ${moveit_ros_planning_interface_TARGETS}
     ${moveit_task_constructor_core_TARGETS}
     ${moveit_planning_interfaces_TARGETS}
+  )
+
+  ament_add_gtest(motion_planning_pipeline_test
+    test/motion_planning_pipeline_test.cpp
+    src/motion_planning_pipeline.cpp
+    src/object_world_scene.cpp
+    src/moveit_scene_synchronizer.cpp
+  )
+  target_include_directories(motion_planning_pipeline_test PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  )
+  target_link_libraries(motion_planning_pipeline_test
+    ament_index_cpp::ament_index_cpp
+    rclcpp::rclcpp
+    absl::log
+    absl::strings
+    Eigen3::Eigen
+    geometric_shapes::geometric_shapes
+    flowstate_ros_bridge::flowstate_ros_builtin_bridges
+    flowstate_ros_bridge::flowstate_ros_bridge_component
+    flowstate_ros_bridge::world
+    intrinsic_sdk_cmake::intrinsic_sdk_cmake
+    pluginlib::pluginlib
+    srdfdom::srdfdom
+    urdfdom::urdf_parser
+    ${SERVICE_NAME}_protos
+    ${std_srvs_TARGETS}
+    ${geometry_msgs_TARGETS}
+    ${sensor_msgs_TARGETS}
+    ${shape_msgs_TARGETS}
+    ${trajectory_msgs_TARGETS}
+    ${tf2_msgs_TARGETS}
+    ${moveit_msgs_TARGETS}
+    ${moveit_core_TARGETS}
+    ${moveit_ros_planning_TARGETS}
+    ${moveit_planning_interfaces_TARGETS}
+    tf2_ros::tf2_ros
+    PkgConfig::LTTNG_UST
   )
 
   find_package(ament_cmake_pytest REQUIRED)
