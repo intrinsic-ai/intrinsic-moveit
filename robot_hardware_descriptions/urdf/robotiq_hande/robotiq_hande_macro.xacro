@@ -83,17 +83,33 @@ limitations under the License.
         </geometry>
       </visual>
 
-      <collision name="collision1">
-        <origin xyz="0.028 0 0.15" rpy="0 0 0"/>
+      <!-- Primitive box colliders matching intrinsic-omts robotiq_hande.sdf
+           (flat aluminum fingers + rack). -->
+      <collision name="collision_finger_tip">
+        <origin xyz="0.028 0 0.1455" rpy="0 0 0"/>
         <geometry>
-          <sphere radius="0.003"/>
+          <box size="0.008 0.021 0.023"/>
         </geometry>
       </collision>
 
-      <collision name="collision2">
-        <origin xyz="0.033 0 0.127" rpy="0 0 0"/>
+      <collision name="collision_finger_stem">
+        <origin xyz="0.0309 0 0.12275" rpy="0 0 0"/>
         <geometry>
-          <box size="0.005 0.02 0.02"/>
+          <box size="0.0098 0.021 0.0225"/>
+        </geometry>
+      </collision>
+
+      <collision name="collision_finger_mount">
+        <origin xyz="0.027075 -0.014625 0.115" rpy="0 0 0"/>
+        <geometry>
+          <box size="0.01745 0.00825 0.007"/>
+        </geometry>
+      </collision>
+
+      <collision name="collision_rack">
+        <origin xyz="0.013949 -0.01425 0.1033" rpy="0 0 -1.570796"/>
+        <geometry>
+          <box size="0.005967 0.043104 0.0164"/>
         </geometry>
       </collision>
     </link>
@@ -114,17 +130,33 @@ limitations under the License.
         </geometry>
       </visual>
 
-      <collision name="collision1">
-        <origin xyz="-0.028 0 0.15" rpy="0 0 0"/>
+      <!-- Primitive box colliders matching intrinsic-omts robotiq_hande.sdf
+           (180 deg Z-mirror of hande_finger_link_l). -->
+      <collision name="collision_finger_tip">
+        <origin xyz="-0.028 0 0.1455" rpy="0 0 0"/>
         <geometry>
-          <sphere radius="0.003"/>
+          <box size="0.008 0.021 0.023"/>
         </geometry>
       </collision>
 
-      <collision name="collision2">
-        <origin xyz="-0.033 0 0.127" rpy="0 0 0"/>
+      <collision name="collision_finger_stem">
+        <origin xyz="-0.0309 0 0.12275" rpy="0 0 0"/>
         <geometry>
-          <box size="0.005 0.02 0.02"/>
+          <box size="0.0098 0.021 0.0225"/>
+        </geometry>
+      </collision>
+
+      <collision name="collision_finger_mount">
+        <origin xyz="-0.027075 0.014625 0.115" rpy="0 0 0"/>
+        <geometry>
+          <box size="0.01745 0.00825 0.007"/>
+        </geometry>
+      </collision>
+
+      <collision name="collision_rack">
+        <origin xyz="-0.014107 0.01425 0.1033" rpy="0 0 -4.712389"/>
+        <geometry>
+          <box size="0.005967 0.04339 0.0164"/>
         </geometry>
       </collision>
     </link>
