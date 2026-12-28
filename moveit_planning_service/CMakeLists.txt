@@ -118,7 +118,7 @@ add_library(status_monitor_lib STATIC
 )
 target_include_directories(status_monitor_lib PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 target_link_libraries(status_monitor_lib
- PUBLIC
+  PUBLIC
   intrinsic_sdk_cmake::intrinsic_sdk_cmake
   rclcpp::rclcpp
   rclcpp_action::rclcpp_action
@@ -134,7 +134,7 @@ target_link_libraries(status_monitor_lib
 add_executable(status_monitor src/status_monitor_main.cpp)
 target_include_directories(status_monitor PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 target_link_libraries(status_monitor
- PUBLIC
+  PUBLIC
   status_monitor_lib
 )
 
@@ -326,6 +326,6 @@ if(BUILD_TESTING)
     test_test_motion_planning_integration.test.py
     PROPERTIES RESOURCE_LOCK moveit_launch_integration
   )
-endif(BUILD_TESTING)
+endif()
 
 ament_package()

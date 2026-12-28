@@ -17,6 +17,7 @@
 import os
 from pathlib import Path
 import sys
+from typing import Any
 import unittest
 
 os.environ.setdefault('RMW_IMPLEMENTATION', 'rmw_zenoh_cpp')
@@ -47,14 +48,14 @@ generate_test_description.__ready_to_test_action_timeout__ = 60.0
 
 
 class TestMotionPlanningIntegration(unittest.TestCase):
-    EXPECTED_JOINTS = [
+    EXPECTED_JOINTS = (
         'shoulder_pan_joint',
         'shoulder_lift_joint',
         'elbow_joint',
         'wrist_1_joint',
         'wrist_2_joint',
         'wrist_3_joint',
-    ]
+    )
 
     @classmethod
     def setUpClass(cls):
@@ -77,7 +78,9 @@ class TestMotionPlanningIntegration(unittest.TestCase):
     def tearDown(self):
         self.node.destroy_node()
 
-    def _send_and_wait(self, goal: PlanMotion.Goal, timeout_sec: float = 20.0):
+    def _send_and_wait(
+        self, goal: PlanMotion.Goal, timeout_sec: float = 20.0
+    ) -> Any:
         goal_future = self.client.send_goal_async(goal)
         rclpy.spin_until_future_complete(
             self.node, goal_future, timeout_sec=timeout_sec
@@ -108,7 +111,7 @@ class TestMotionPlanningIntegration(unittest.TestCase):
             self.assertEqual(resp.status, GoalStatus.STATUS_SUCCEEDED)
             self.assertEqual(resp.result.error_code.val, MoveItErrorCodes.SUCCESS)
             self.assertEqual(
-                list(resp.result.trajectory.joint_names), self.EXPECTED_JOINTS
+                tuple(resp.result.trajectory.joint_names), self.EXPECTED_JOINTS
             )
             self.assertGreaterEqual(len(resp.result.trajectory.points), 2)
             for pt in resp.result.trajectory.points:
@@ -132,7 +135,7 @@ class TestMotionPlanningIntegration(unittest.TestCase):
         self.assertEqual(resp.status, GoalStatus.STATUS_SUCCEEDED)
         self.assertEqual(resp.result.error_code.val, MoveItErrorCodes.SUCCESS)
         self.assertEqual(
-            list(resp.result.trajectory.joint_names), self.EXPECTED_JOINTS
+            tuple(resp.result.trajectory.joint_names), self.EXPECTED_JOINTS
         )
         self.assertGreaterEqual(len(resp.result.trajectory.points), 2)
         for pt in resp.result.trajectory.points:

@@ -44,7 +44,7 @@ TEST_F(StatusMonitorTest, UninitializedServiceReportsOfflineMoveGroup) {
   auto client = std::make_shared<MoveItStatusClient>(options);
   EXPECT_FALSE(client->is_disabled());
 
-  const auto report = client->check_health();
+  const SubsystemHealthReport report = client->check_health();
   EXPECT_FALSE(report.healthy);
   EXPECT_EQ(report.title, "MoveIt move_group is Offline");
 }
@@ -105,7 +105,7 @@ TEST_F(StatusMonitorTest, MissingActionServersReportsPlanningNodeOffline) {
   exec.add_node(client);
   std::thread spin_thread([&exec]() { exec.spin(); });
 
-  const auto report = client->check_health();
+  const SubsystemHealthReport report = client->check_health();
   exec.cancel();
   if (spin_thread.joinable()) {
     spin_thread.join();
@@ -166,7 +166,7 @@ TEST_F(StatusMonitorTest,
   ASSERT_TRUE(
       probe_motion_client->wait_for_action_server(std::chrono::seconds(2)));
 
-  const auto report = client->check_health();
+  const SubsystemHealthReport report = client->check_health();
   exec.cancel();
   if (spin_thread.joinable()) {
     spin_thread.join();

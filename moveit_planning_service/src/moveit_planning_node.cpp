@@ -17,7 +17,10 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstddef>
+#include <cstdint>
 #include <deque>
+#include <exception>
 #include <fstream>
 #include <functional>
 #include <map>
@@ -30,15 +33,21 @@
 #include <moveit_planning_interfaces/action/plan_motion.hpp>
 #include <mutex>
 #include <optional>
+#include <rcl_interfaces/msg/parameter_descriptor.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <std_srvs/srv/trigger.hpp>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "absl/flags/flag.h"
+#include "absl/status/status.h"
+#include "absl/status/statusor.h"
+#include "absl/time/time.h"
 #include "flowstate_ros_bridge/world.hpp"
+#include "grpcpp/channel.h"
 #include "grpcpp/security/credentials.h"
 #include "intrinsic/connect/cc/grpc/channel.h"
 #include "intrinsic/platform/pubsub/pubsub.h"
@@ -82,7 +91,7 @@ void SetDoubleParameterSafe(const rclcpp::Node::SharedPtr& node,
     node->declare_parameter(name, rclcpp::ParameterValue(value), desc);
     return;
   }
-  const auto type = node->get_parameter(name).get_type();
+  const rclcpp::ParameterType type = node->get_parameter(name).get_type();
   if (type == rclcpp::ParameterType::PARAMETER_INTEGER) {
     // Auto-declared integer overrides cannot accept double unless dynamic.
     try {
@@ -100,6 +109,12 @@ void SetDoubleParameterSafe(const rclcpp::Node::SharedPtr& node,
 // cached obstacle BVHs across consecutive PlanMotion requests.
 class MotionGoalWorkerPool {
  public:
+  enum class EnqueueResult {
+    kEnqueued,
+    kShuttingDown,
+    kQueueFull,
+  };
+
   explicit MotionGoalWorkerPool(std::size_t num_workers = 4,
                                 std::size_t max_pending_goals = 16)
       : max_pending_goals_(std::max<std::size_t>(1, max_pending_goals)) {
@@ -109,6 +124,9 @@ class MotionGoalWorkerPool {
       workers_.emplace_back([this]() { WorkerLoop(); });
     }
   }
+
+  MotionGoalWorkerPool(const MotionGoalWorkerPool&) = delete;
+  MotionGoalWorkerPool& operator=(const MotionGoalWorkerPool&) = delete;
 
   ~MotionGoalWorkerPool() { CancelAllAndShutdown(); }
 
@@ -141,12 +159,6 @@ class MotionGoalWorkerPool {
     }
   }
 
-  enum class EnqueueResult {
-    kEnqueued,
-    kShuttingDown,
-    kQueueFull,
-  };
-
   EnqueueResult Enqueue(std::function<void()> task) {
     {
       std::lock_guard<std::mutex> lock(mutex_);
@@ -172,7 +184,7 @@ class MotionGoalWorkerPool {
     {
       std::lock_guard<std::mutex> lock(mutex_);
       shutting_down_ = true;
-      for (auto& [_, flag] : cancel_flags_) {
+      for (auto& [unused_uuid, flag] : cancel_flags_) {
         flag->store(true);
       }
       to_join.swap(workers_);
@@ -320,12 +332,13 @@ RegisterPlanMotionActionServer(
   auto handle_accepted =
       [node, motion_pipeline,
        goal_pool](const std::shared_ptr<PlanMotionGoalHandle>& goal_handle) {
-        const auto uuid = goal_handle->get_goal_id();
-        auto cancel_flag = goal_pool->GetOrRegisterGoal(uuid);
+        const rclcpp_action::GoalUUID uuid = goal_handle->get_goal_id();
+        const std::shared_ptr<std::atomic<bool>> cancel_flag =
+            goal_pool->GetOrRegisterGoal(uuid);
         if (goal_handle->is_canceling()) {
           cancel_flag->store(true);
         }
-        const auto enqueue_status =
+        const MotionGoalWorkerPool::EnqueueResult enqueue_status =
             goal_pool->Enqueue([node, goal_handle, motion_pipeline, goal_pool,
                                 uuid, cancel_flag]() {
               ExecutePlanMotionTask(node, goal_handle, motion_pipeline,
@@ -925,21 +938,21 @@ int main(int argc, char** argv) {
                      "Failed to initialize MoveIt Scene Synchronizer!");
         scene_synchronizer.reset();
       } else {
-        auto channel_or =
+        const absl::StatusOr<std::shared_ptr<grpc::Channel>> channel =
             intrinsic::connect::GrpcChannel(ingress_addr)
                 .WithTimeout(absl::Seconds(10))
                 .WithUnlimitedMessageSizeChannelArgs()
                 .WithChannelCredentials(grpc::InsecureChannelCredentials())
                 .Connect();
-        if (channel_or.ok()) {
+        if (channel.ok()) {
           object_world_stub =
-              intrinsic_proto::world::ObjectWorldService::NewStub(*channel_or);
+              intrinsic_proto::world::ObjectWorldService::NewStub(*channel);
         } else {
           RCLCPP_WARN(
               node->get_logger(),
               "Failed to connect ObjectWorld stub for MotionPlanningPipeline: "
               "%s",
-              channel_or.status().ToString().c_str());
+              channel.status().ToString().c_str());
         }
       }
     }
@@ -1015,9 +1028,10 @@ int main(int argc, char** argv) {
   auto goal_pool = std::make_shared<MotionGoalWorkerPool>(
       /*num_workers=*/4, /*max_pending_goals=*/16);
 
-  auto motion_action_server =
-      RegisterPlanMotionActionServer(node, scene_ready, motion_pipeline,
-                                     goal_pool, motion_action_callback_group);
+  const rclcpp_action::Server<PlanMotionAction>::SharedPtr
+      motion_action_server = RegisterPlanMotionActionServer(
+          node, scene_ready, motion_pipeline, goal_pool,
+          motion_action_callback_group);
 
   auto grasp_action_server = rclcpp_action::create_server<PlanGraspsAction>(
       node, "grasp_planning/plan_grasps",
@@ -1050,7 +1064,7 @@ int main(int argc, char** argv) {
       node, planning_scene_client, scene_synchronizer, scene_ready);
 
   rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(),
-                                                    4);
+                                                    /*number_of_threads=*/4);
   executor.add_node(node);
   executor.spin();
 
