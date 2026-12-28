@@ -48,15 +48,18 @@ TEST(MoveItPlanMotionSkillTest, PopulateCollisionSettingsMapsExclusions) {
 }
 
 TEST(MoveItPlanMotionSkillTest,
-     PopulateCollisionSettingsMapsDisableCollisionCheckingAndRejectsMinMargin) {
+     PopulateCollisionSettingsMapsDisableCollisionChecking) {
   intrinsic_proto::world::CollisionSettings disabled_settings;
   disabled_settings.set_disable_collision_checking(true);
   PlanMotion::Goal goal;
   ASSERT_TRUE(PopulateCollisionSettings(disabled_settings, goal).ok());
   EXPECT_TRUE(goal.disable_collision_checking);
+}
 
+TEST(MoveItPlanMotionSkillTest, RejectsMinimumCollisionMargin) {
   intrinsic_proto::world::CollisionSettings margin_settings;
   margin_settings.set_minimum_margin(0.02f);
+  PlanMotion::Goal goal;
   const absl::Status status = PopulateCollisionSettings(margin_settings, goal);
   EXPECT_EQ(status.code(), absl::StatusCode::kUnimplemented);
 }
