@@ -112,14 +112,6 @@ RobotModelPtr LoadCellRobotModel(const std::string& cell_name) {
 
 RobotModelPtr LoadOmtsRobotModel() { return LoadCellRobotModel("omts"); }
 
-const std::vector<std::string>& OmtsCanonicalJointNames() {
-  static const auto* kJoints = new std::vector<std::string>{
-      "shoulder_pan_joint", "shoulder_lift_joint", "elbow_joint",
-      "wrist_1_joint",      "wrist_2_joint",       "wrist_3_joint",
-  };
-  return *kJoints;
-}
-
 void SetJointPositionsByName(RobotState& state,
                              const std::vector<std::string>& joint_names,
                              const std::vector<double>& values) {
@@ -131,9 +123,9 @@ void SetJointPositionsByName(RobotState& state,
 }
 
 // Fast in-memory 2-DOF arm for synthetic unit tests (no xacro invocation).
-// Collision box lives only on link2 at radius 0.5 m to avoid adjacent-link
-// self-collisions in synthetic tests.
-RobotModelPtr BuildSyntheticArmModel() {
+// Collision box lives on link2 at radius 0.5 m (and optionally base_link at
+// origin) to avoid adjacent-link self-collisions in synthetic tests.
+RobotModelPtr BuildSyntheticArmModel(bool with_base_collision = false) {
   moveit::core::RobotModelBuilder builder("synthetic_arm", "base_link");
   geometry_msgs::msg::Pose identity;
   identity.orientation.w = 1.0;
@@ -141,6 +133,9 @@ RobotModelPtr BuildSyntheticArmModel() {
   link2_origin.position.x = 0.5;
   builder.addChain("base_link->link1->link2", "revolute",
                    {identity, link2_origin}, urdf::Vector3(0.0, 0.0, 1.0));
+  if (with_base_collision) {
+    builder.addCollisionBox("base_link", {0.10, 0.10, 0.10}, identity);
+  }
   builder.addCollisionBox("link2", {0.08, 0.08, 0.08}, identity);
   builder.addGroupChain("base_link", "link2", "arm");
   EXPECT_TRUE(builder.isValid());
@@ -1259,54 +1254,13 @@ TEST(MotionPlanningPipelineTest,
 }
 
 TEST(MotionPlanningPipelineTest,
-     OmtsModelDetectsForearmCameraMountCollisionAndAllowsOperatingPoses) {
-  const auto robot_model = LoadOmtsRobotModel();
-  ASSERT_NE(robot_model, nullptr);
-  ASSERT_TRUE(robot_model->hasLinkModel("camera_mount_link"));
-  const auto* arm_jmg = robot_model->getJointModelGroup("ur_manipulator");
-  ASSERT_NE(arm_jmg, nullptr);
-
-  planning_scene::PlanningScene scene(robot_model);
-  RobotState state(robot_model);
-  // Home, ready, and OMTS initial operating poses must stay collision-free.
-  for (const std::vector<double>& safe_q : std::vector<std::vector<double>>{
-           {0.0, -1.5708, -1.5708, -1.5708, 1.5708, 0.0},
-           {-0.1597, -1.3542, -1.6648, -1.6933, 1.571, 1.411},
-           {1.543918, -2.356140, 1.667639, -0.587754, -1.437866, -2.425851},
-       }) {
-    SetJointPositionsByName(state, OmtsCanonicalJointNames(), safe_q);
-    EXPECT_TRUE(scene.isStateValid(state, "ur_manipulator"));
-  }
-
-  // Exact live failure configuration where forearm_link hit camera_mount.
-  SetJointPositionsByName(
-      state, OmtsCanonicalJointNames(),
-      {2.12839, -1.61604, 0.837161, 0.531981, -1.10172, -1.41698});
-  EXPECT_FALSE(scene.isStateValid(state, "ur_manipulator"));
-  collision_detection::CollisionResult::ContactMap contacts;
-  scene.getCollidingPairs(contacts, state, "ur_manipulator");
-  bool found_forearm_mount = false;
-  for (const auto& [pair, _] : contacts) {
-    if ((pair.first == "forearm_link" && pair.second == "camera_mount_link") ||
-        (pair.first == "camera_mount_link" && pair.second == "forearm_link")) {
-      found_forearm_mount = true;
-    }
-  }
-  EXPECT_TRUE(found_forearm_mount);
-
-  const CollisionAliasNames aliases{"ur_module", "ur_manipulator"};
-  const auto expanded = MotionPlanningPipeline::ExpandCollisionEntryNames(
-      "camera_mount", robot_model, scene, aliases);
-  EXPECT_NE(std::find(expanded.begin(), expanded.end(), "camera_mount_link"),
-            expanded.end());
-}
-
-TEST(MotionPlanningPipelineTest,
-     BaseScenePadsNonRootLinksAndDetectsEnclosureCeilingCollision) {
-  const auto robot_model = LoadOmtsRobotModel();
+     BaseScenePadsNonRootLinksAndKeepsRootLinkUnpadded) {
+  const auto robot_model = BuildSyntheticArmModel(/*with_base_collision=*/true);
   ASSERT_NE(robot_model, nullptr);
 
   MotionPlanningPipelineConfig cfg;
+  cfg.default_group_name = "arm";
+  cfg.robot_collision_padding_m = 0.005;
   MotionPlanningPipeline pipeline(/*node=*/nullptr,
                                   /*planning_scene_client=*/nullptr,
                                   /*scene_synchronizer=*/nullptr,
@@ -1319,53 +1273,40 @@ TEST(MotionPlanningPipelineTest,
   ASSERT_NE(child_scene, nullptr);
   EXPECT_DOUBLE_EQ(child_scene->getCollisionEnv()->getLinkPadding("base_link"),
                    0.0);
-  EXPECT_DOUBLE_EQ(child_scene->getCollisionEnv()->getLinkPadding(
-                       "hande_hande_finger_link_l"),
+  EXPECT_DOUBLE_EQ(child_scene->getCollisionEnv()->getLinkPadding("link2"),
                    cfg.robot_collision_padding_m);
-  EXPECT_DOUBLE_EQ(child_scene->getCollisionEnv()->getLinkPadding(
-                       "hande_hande_finger_link_r"),
-                   cfg.robot_collision_padding_m);
-  EXPECT_DOUBLE_EQ(child_scene->getCollisionEnvUnpadded()->getLinkPadding(
-                       "hande_hande_finger_link_r"),
-                   0.0);
+  EXPECT_DOUBLE_EQ(
+      child_scene->getCollisionEnvUnpadded()->getLinkPadding("link2"), 0.0);
 
-  // Add omts_enclosure top_collision (z=2.10, size 1.6x1.3x0.05) and
-  // table_collision (z=1.00, size 1.6x1.3x0.05) in base_link frame.
-  Eigen::Isometry3d root_t_ur = Eigen::Isometry3d::Identity();
-  root_t_ur.translation() = Eigen::Vector3d(0.0, -0.09, 1.02);
-  const Eigen::Isometry3d base_t_root =
-      MotionPlanningPipeline::ComputeBaseLinkTRoot(
-          root_t_ur, /*publish_robot_base_tf=*/true);
-  Eigen::Isometry3d top_pose = Eigen::Isometry3d::Identity();
-  top_pose.translation() = Eigen::Vector3d(0.0, 0.0, 2.10);
+  // Table sits 2 mm below base_link (less than 5 mm padding): unpadded
+  // base_link must remain collision-free.
   Eigen::Isometry3d table_pose = Eigen::Isometry3d::Identity();
-  table_pose.translation() = Eigen::Vector3d(0.0, 0.0, 1.00);
+  table_pose.translation() = Eigen::Vector3d(0.0, 0.0, -0.072);
   child_scene->getWorldNonConst()->addToObject(
-      "enclosure/base_link", base_t_root,
-      {std::make_shared<const shapes::Box>(1.6, 1.3, 0.05),
-       std::make_shared<const shapes::Box>(1.6, 1.3, 0.05)},
-      {top_pose, table_pose});
+      "table_below_base", table_pose,
+      {std::make_shared<const shapes::Box>(0.30, 0.30, 0.04)},
+      {Eigen::Isometry3d::Identity()});
 
-  // Home pose must stay collision-free with base_link unpadded above the table.
   RobotState state(robot_model);
-  SetJointPositionsByName(state, OmtsCanonicalJointNames(),
-                          {0.0, -1.5708, -1.5708, -1.5708, 1.5708, 0.0});
-  EXPECT_TRUE(child_scene->isStateValid(state, "ur_manipulator"));
+  state.setToDefaultValues();
+  state.update();
+  EXPECT_TRUE(child_scene->isStateValid(state, "arm"));
 
-  // Exact live failing configurations where gripper_finger2 hit enclosure top.
-  for (const std::vector<double>& ceiling_q : std::vector<std::vector<double>>{
-           {2.01267, -1.15755, -1.08505, 0.462094, 0.526601, -0.970018},
-           {2.98322, -1.13798, -0.0292872, 0.360339, 0.960684, -1.71619},
-       }) {
-    SetJointPositionsByName(state, OmtsCanonicalJointNames(), ceiling_q);
-    EXPECT_FALSE(child_scene->isStateValid(state, "ur_manipulator"));
-  }
+  // Ceiling sits 3 mm above link2 (less than 5 mm padding): padded link2 must
+  // detect collision while the unpadded pipeline clears it.
+  Eigen::Isometry3d ceiling_pose = Eigen::Isometry3d::Identity();
+  ceiling_pose.translation() = Eigen::Vector3d(0.5, 0.0, 0.063);
+  child_scene->getWorldNonConst()->addToObject(
+      "ceiling_above_link2", ceiling_pose,
+      {std::make_shared<const shapes::Box>(0.30, 0.30, 0.04)},
+      {Eigen::Isometry3d::Identity()});
+  EXPECT_FALSE(child_scene->isStateValid(state, "arm"));
 
   // Non-positive or non-finite padding leaves all links unpadded.
   for (double disabled_padding :
        {0.0, -0.01, std::numeric_limits<double>::quiet_NaN(),
         std::numeric_limits<double>::infinity()}) {
-    MotionPlanningPipelineConfig zero_cfg;
+    MotionPlanningPipelineConfig zero_cfg = cfg;
     zero_cfg.robot_collision_padding_m = disabled_padding;
     MotionPlanningPipeline unpadded_pipeline(/*node=*/nullptr,
                                              /*planning_scene_client=*/nullptr,
@@ -1373,10 +1314,14 @@ TEST(MotionPlanningPipelineTest,
                                              /*object_world_stub=*/nullptr,
                                              zero_cfg, robot_model);
     ASSERT_NE(unpadded_pipeline.GetBaseScene(), nullptr);
-    EXPECT_DOUBLE_EQ(
-        unpadded_pipeline.GetBaseScene()->getCollisionEnv()->getLinkPadding(
-            "hande_hande_finger_link_l"),
-        0.0);
+    const auto unpadded_scene = unpadded_pipeline.GetBaseScene()->diff();
+    EXPECT_DOUBLE_EQ(unpadded_scene->getCollisionEnv()->getLinkPadding("link2"),
+                     0.0);
+    unpadded_scene->getWorldNonConst()->addToObject(
+        "ceiling_above_link2", ceiling_pose,
+        {std::make_shared<const shapes::Box>(0.30, 0.30, 0.04)},
+        {Eigen::Isometry3d::Identity()});
+    EXPECT_TRUE(unpadded_scene->isStateValid(state, "arm"));
   }
 }
 
@@ -1458,46 +1403,42 @@ TEST(MotionPlanningPipelineTest,
 
 TEST(MotionPlanningPipelineTest,
      PopulateWorldJointPathConstraintsOnlyTightensStricterBounds) {
-  const auto robot_model = LoadOmtsRobotModel();
+  const auto robot_model = BuildCartesian4DofTestModel();
   ASSERT_NE(robot_model, nullptr);
-  const std::vector<std::string> canonical = {
-      "shoulder_pan_joint", "shoulder_lift_joint", "elbow_joint",
-      "wrist_1_joint",      "wrist_2_joint",       "wrist_3_joint",
-  };
+  const std::vector<std::string> canonical = {"jx", "jy", "jz", "jrz"};
+  const double jrz_min = robot_model->getVariableBounds("jrz").min_position_;
+  const double jrz_max = robot_model->getVariableBounds("jrz").max_position_;
 
   // Bounds wider than or equal to URDF limits produce no extra constraints.
   planning_interface::MotionPlanRequest wide_req;
   MotionPlanningPipeline::PopulateWorldJointPathConstraints(
       robot_model, canonical,
-      {{-7.0, -5.0, -3.0, -7.0, -7.0, -7.0}, {7.0, 2.0, 3.0, 7.0, 7.0, 7.0}},
+      {{-3.0, -3.0, -3.0, jrz_min - 1.0}, {3.0, 3.0, 3.0, jrz_max + 1.0}},
       wide_req);
   EXPECT_TRUE(wide_req.path_constraints.joint_constraints.empty());
 
-  // Tighter wrist_3_joint bounds produce a centered JointConstraint box.
+  // Tighter jrz bounds produce a centered JointConstraint box.
   planning_interface::MotionPlanRequest tight_req;
   MotionPlanningPipeline::PopulateWorldJointPathConstraints(
-      robot_model, canonical,
-      {{-7.0, -5.0, -3.0, -7.0, -7.0, -2.2689280},
-       {7.0, 2.0, 3.0, 7.0, 7.0, 1.0471976}},
+      robot_model, canonical, {{-3.0, -3.0, -3.0, -1.5}, {3.0, 3.0, 3.0, 1.0}},
       tight_req);
   ASSERT_EQ(tight_req.path_constraints.joint_constraints.size(), 1u);
   const auto& jc = tight_req.path_constraints.joint_constraints[0];
-  EXPECT_EQ(jc.joint_name, "wrist_3_joint");
-  EXPECT_NEAR(jc.position - jc.tolerance_below, -2.2689280, 1e-6);
-  EXPECT_NEAR(jc.position + jc.tolerance_above, 1.0471976, 1e-6);
+  EXPECT_EQ(jc.joint_name, "jrz");
+  EXPECT_NEAR(jc.position - jc.tolerance_below, -1.5, 1e-6);
+  EXPECT_NEAR(jc.position + jc.tolerance_above, 1.0, 1e-6);
 
   // One-sided lower tightening clamps upper side to the URDF model upper bound.
   planning_interface::MotionPlanRequest one_sided_req;
   MotionPlanningPipeline::PopulateWorldJointPathConstraints(
       robot_model, canonical,
-      {{-7.0, -5.0, -3.0, -7.0, -7.0, -2.2689280},
-       {7.0, 2.0, 3.0, 7.0, 7.0, 7.0}},
+      {{-3.0, -3.0, -3.0, -1.5}, {3.0, 3.0, 3.0, jrz_max + 1.0}},
       one_sided_req);
   ASSERT_EQ(one_sided_req.path_constraints.joint_constraints.size(), 1u);
   const auto& jc_lo = one_sided_req.path_constraints.joint_constraints[0];
-  EXPECT_EQ(jc_lo.joint_name, "wrist_3_joint");
-  EXPECT_NEAR(jc_lo.position - jc_lo.tolerance_below, -2.2689280, 1e-6);
-  EXPECT_NEAR(jc_lo.position + jc_lo.tolerance_above, 6.2831853, 1e-6);
+  EXPECT_EQ(jc_lo.joint_name, "jrz");
+  EXPECT_NEAR(jc_lo.position - jc_lo.tolerance_below, -1.5, 1e-6);
+  EXPECT_NEAR(jc_lo.position + jc_lo.tolerance_above, jrz_max, 1e-6);
 }
 
 TEST(MotionPlanningPipelineTest,

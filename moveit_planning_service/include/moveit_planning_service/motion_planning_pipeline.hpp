@@ -218,6 +218,13 @@ class MotionPlanningPipeline {
   /**
    * @brief Computes base_link_T_root from ObjectWorld root_T_robot_base and the
    * configured 180-degree Z static transform.
+   *
+   * ObjectWorld expresses obstacles and Cartesian targets in `root`, whereas
+   * MoveIt plans in `base_link` (which is rotated 180 degrees around Z from
+   * `robot_base_frame` when `publish_robot_base_tf` is true, matching
+   * `PublishStaticTransforms`). Computing this transform directly from
+   * ObjectWorld keeps per-request planning accurate for both live and preview
+   * worlds without relying on `/tf`.
    */
   static Eigen::Isometry3d ComputeBaseLinkTRoot(
       const Eigen::Isometry3d& root_t_robot_base, bool publish_robot_base_tf);
