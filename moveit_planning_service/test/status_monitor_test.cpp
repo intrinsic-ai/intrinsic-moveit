@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "moveit_msgs/srv/get_planning_scene.hpp"
+#include "moveit_planning_interfaces/action/plan_grasps.hpp"
 #include "moveit_planning_interfaces/action/plan_motion.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "rclcpp_action/rclcpp_action.hpp"
@@ -117,23 +118,22 @@ TEST_F(StatusMonitorTest, MissingActionServersReportsPlanningNodeOffline) {
             std::string::npos);
 }
 
-TEST_F(StatusMonitorTest,
-       MotionActionServerOnlyWithoutGraspActionServerReportsUnhealthy) {
-  using PlanMotion = moveit_planning_interfaces::action::PlanMotion;
-  using GoalHandle = rclcpp_action::ServerGoalHandle<PlanMotion>;
+template <typename ActionT>
+SubsystemHealthReport CheckHealthWithSingleActionServer(
+    const std::string& server_node_name, const std::string& action_name) {
+  using GoalHandle = rclcpp_action::ServerGoalHandle<ActionT>;
 
-  auto server_node =
-      std::make_shared<rclcpp::Node>("mock_move_group_and_motion_only");
+  auto server_node = std::make_shared<rclcpp::Node>(server_node_name);
   auto scene_srv =
       server_node->create_service<moveit_msgs::srv::GetPlanningScene>(
           "/get_planning_scene",
           [](const std::shared_ptr<moveit_msgs::srv::GetPlanningScene::Request>,
              std::shared_ptr<moveit_msgs::srv::GetPlanningScene::Response>
                  resp) { resp->scene.name = "test"; });
-  auto motion_srv = rclcpp_action::create_server<PlanMotion>(
-      server_node, "motion_planning/plan_motion",
+  auto action_srv = rclcpp_action::create_server<ActionT>(
+      server_node, action_name,
       [](const rclcpp_action::GoalUUID&,
-         const std::shared_ptr<const PlanMotion::Goal>&) {
+         const std::shared_ptr<const typename ActionT::Goal>&) {
         return rclcpp_action::GoalResponse::REJECT;
       },
       [](const std::shared_ptr<GoalHandle>&) {
@@ -153,8 +153,8 @@ TEST_F(StatusMonitorTest,
   auto probe_scene_client =
       probe_node->create_client<moveit_msgs::srv::GetPlanningScene>(
           "/get_planning_scene");
-  auto probe_motion_client = rclcpp_action::create_client<PlanMotion>(
-      probe_node, "motion_planning/plan_motion");
+  auto probe_action_client =
+      rclcpp_action::create_client<ActionT>(probe_node, action_name);
 
   rclcpp::executors::SingleThreadedExecutor exec;
   exec.add_node(server_node);
@@ -162,19 +162,39 @@ TEST_F(StatusMonitorTest,
   exec.add_node(probe_node);
   std::thread spin_thread([&exec]() { exec.spin(); });
 
-  ASSERT_TRUE(probe_scene_client->wait_for_service(std::chrono::seconds(2)));
-  ASSERT_TRUE(
-      probe_motion_client->wait_for_action_server(std::chrono::seconds(2)));
+  EXPECT_TRUE(probe_scene_client->wait_for_service(std::chrono::seconds(2)));
+  EXPECT_TRUE(
+      probe_action_client->wait_for_action_server(std::chrono::seconds(2)));
 
   const SubsystemHealthReport report = client->check_health();
   exec.cancel();
   if (spin_thread.joinable()) {
     spin_thread.join();
   }
+  return report;
+}
+
+TEST_F(StatusMonitorTest,
+       MotionActionServerOnlyWithoutGraspActionServerReportsUnhealthy) {
+  const SubsystemHealthReport report = CheckHealthWithSingleActionServer<
+      moveit_planning_interfaces::action::PlanMotion>(
+      "mock_move_group_and_motion_only", "motion_planning/plan_motion");
 
   EXPECT_FALSE(report.healthy);
   EXPECT_EQ(report.title, "Planning Service Node Offline");
   EXPECT_NE(report.message.find("grasp_planning/plan_grasps"),
+            std::string::npos);
+}
+
+TEST_F(StatusMonitorTest,
+       GraspActionServerOnlyWithoutMotionActionServerReportsUnhealthy) {
+  const SubsystemHealthReport report = CheckHealthWithSingleActionServer<
+      moveit_planning_interfaces::action::PlanGrasps>(
+      "mock_move_group_and_grasp_only", "grasp_planning/plan_grasps");
+
+  EXPECT_FALSE(report.healthy);
+  EXPECT_EQ(report.title, "Planning Service Node Offline");
+  EXPECT_NE(report.message.find("motion_planning/plan_motion"),
             std::string::npos);
 }
 
