@@ -14,18 +14,56 @@
 
 syntax = "proto3";
 
-package com.generic.skills.motion;
+package ai.intrinsic.skills.moveit;
 
 import "intrinsic/icon/proto/joint_space.proto";
+import "intrinsic/math/proto/pose.proto";
+import "intrinsic/motion_planning/proto/v1/motion_planning.proto";
+import "intrinsic/world/proto/collision_settings.proto";
+import "intrinsic/world/proto/object_world_refs.proto";
 
-message MotionPlanningParams {
-  string group_name = 1;
-  double timeout_ms = 2;
+message CartesianPoseTarget {
+  intrinsic_proto.world.TransformNodeReference moving_frame = 1;
+  intrinsic_proto.world.TransformNodeReference target_frame = 2;
+  optional intrinsic_proto.Pose target_frame_offset = 3;
 }
 
-message MotionPlanningResult {
-  double planning_time = 1;
-  bool success = 2;
-  repeated intrinsic_proto.icon.JointVec geometric_trajectory = 3;
-  repeated intrinsic_proto.icon.JointStatePVA parameterized_trajectory = 4;
+message RelativeCartesianPoseTarget {
+  intrinsic_proto.world.TransformNodeReference moving_frame = 1;
+  intrinsic_proto.Pose relative_pose = 2;
+  optional intrinsic_proto.world.TransformNodeReference reference_frame = 3;
+}
+
+message MoveItPlanMotionParams {
+  enum MotionType {
+    ANY = 0;
+    LINEAR = 1;
+    JOINT = 2;
+  }
+
+  intrinsic_proto.world.ObjectReference robot = 1;
+
+  oneof target {
+    intrinsic_proto.icon.JointVec joint_position = 2;
+    CartesianPoseTarget cartesian_pose = 3;
+    RelativeCartesianPoseTarget relative_cartesian_pose = 4;
+  }
+
+  MotionType motion_type = 5;
+  optional intrinsic_proto.icon.JointVec start_joint_positions = 6;
+  optional intrinsic_proto.world.CollisionSettings collision_settings = 7;
+
+  optional string group_name = 8;
+  optional string tool_frame = 9;
+  optional double timeout_ms = 10;
+  optional string planning_pipeline = 11;
+  optional string planner_id = 12;
+  optional int32 num_planning_attempts = 13;
+  optional string action_name = 14;
+}
+
+message MoveItPlanMotionResult {
+  intrinsic_proto.motion_planning.v1.Path path = 1;
+  repeated string joint_names = 2;
+  double planning_time_sec = 3;
 }
