@@ -17,6 +17,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -187,7 +191,7 @@ absl::StatusOr<PlanMotionClient::GoalHandle::SharedPtr> WaitForGoalHandle(
     }
   }
 
-  auto goal_handle = goal_future.get();
+  PlanMotionClient::GoalHandle::SharedPtr goal_handle = goal_future.get();
   if (!goal_handle) {
     return MakeSkillError(
         kServiceUnavailableErrorCode, absl::StatusCode::kFailedPrecondition,
@@ -221,7 +225,7 @@ absl::StatusOr<PlanMotionAction::Result::SharedPtr> WaitForResult(
     }
   }
 
-  const auto wrapped = result_future.get();
+  const PlanMotionClient::WrappedResult wrapped = result_future.get();
   if (wrapped.code == rclcpp_action::ResultCode::CANCELED) {
     return absl::CancelledError("MoveIt motion planning canceled.");
   }
@@ -256,17 +260,17 @@ class RosActionRuntime {
   absl::StatusOr<PlanMotionAction::Result::SharedPtr> SendGoalAndWait(
       const std::string& action_name, const PlanMotionAction::Goal& goal,
       double timeout_ms, ::intrinsic::skills::SkillCanceller& canceller) {
-    auto client = GetClient(action_name);
+    PlanMotionClient::SharedPtr client = GetClient(action_name);
     const double bounded_ms = (std::isfinite(timeout_ms) && timeout_ms > 0.0)
                                   ? std::min(timeout_ms, kMaxTimeoutMs)
                                   : kDefaultTimeoutMs;
-    const auto plan_budget = std::chrono::milliseconds(
+    const std::chrono::milliseconds plan_budget(
         std::max<int64_t>(1, static_cast<int64_t>(std::ceil(bounded_ms))));
 
     INTR_RETURN_IF_ERROR(
         WaitForActionServer(client, action_name, plan_budget, canceller));
     INTR_ASSIGN_OR_RETURN(
-        const auto goal_handle,
+        const PlanMotionClient::GoalHandle::SharedPtr goal_handle,
         WaitForGoalHandle(client, action_name, goal, canceller));
     return WaitForResult(client, action_name, goal_handle, plan_budget,
                          canceller);
@@ -459,7 +463,8 @@ absl::StatusOr<std::unique_ptr<google::protobuf::Message>> BuildValidatedResult(
     const PlanMotionAction::Result& action_result, bool is_linear) {
   INTR_RETURN_IF_ERROR(MoveItErrorCodeToStatus(
       action_result.error_code.val, action_result.error_message, is_linear));
-  INTR_ASSIGN_OR_RETURN(auto skill_result, BuildSkillResult(action_result));
+  INTR_ASSIGN_OR_RETURN(std::unique_ptr<MoveItPlanMotionResult> skill_result,
+                        BuildSkillResult(action_result));
   return skill_result;
 }
 
@@ -658,7 +663,7 @@ MoveItPlanMotionSkill::PlanImpl(
       (params.has_action_name() && !params.action_name().empty())
           ? params.action_name()
           : kDefaultActionName;
-  INTR_ASSIGN_OR_RETURN(const auto action_result,
+  INTR_ASSIGN_OR_RETURN(const PlanMotionAction::Result::SharedPtr action_result,
                         RosActionRuntime::Instance().SendGoalAndWait(
                             action_name, goal, timeout_ms, canceller));
   const bool is_linear =

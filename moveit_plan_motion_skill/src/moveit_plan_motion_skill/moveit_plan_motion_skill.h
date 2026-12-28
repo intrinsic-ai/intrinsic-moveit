@@ -17,14 +17,15 @@
 
 #include <cstdint>
 #include <memory>
-#include <string>
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "google/protobuf/message.h"
 #include "intrinsic/skills/cc/skill_canceller.h"
 #include "intrinsic/skills/cc/skill_interface.h"
 #include "intrinsic/world/objects/object_world_client.h"
+#include "intrinsic/world/proto/collision_settings.pb.h"
 #include "moveit_plan_motion_skill.pb.h"
 #include "moveit_planning_interfaces/action/plan_motion.hpp"
 

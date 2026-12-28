@@ -16,6 +16,12 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdint>
+#include <memory>
+#include <string>
+
+#include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "intrinsic/util/status/get_extended_status.h"
 #include "intrinsic/world/proto/collision_action.pb.h"
 #include "intrinsic/world/proto/collision_settings.pb.h"
@@ -135,10 +141,11 @@ TEST(MoveItPlanMotionSkillTest,
      BuildSkillResultConvertsJointTrajectoryAndRejectsMalformed) {
   const auto expect_planning_error = [](const PlanMotion::Result& res,
                                         const std::string& expected_substr) {
-    const auto status_or = BuildSkillResult(res);
-    ASSERT_FALSE(status_or.ok());
-    EXPECT_EQ(status_or.status().code(), absl::StatusCode::kInternal);
-    const auto ext = ::intrinsic::GetExtendedStatus(status_or.status());
+    const absl::StatusOr<std::unique_ptr<MoveItPlanMotionResult>> result =
+        BuildSkillResult(res);
+    ASSERT_FALSE(result.ok());
+    EXPECT_EQ(result.status().code(), absl::StatusCode::kInternal);
+    const auto ext = ::intrinsic::GetExtendedStatus(result.status());
     ASSERT_TRUE(ext.has_value());
     EXPECT_EQ(ext->status_code().component(), kSkillComponentId);
     EXPECT_EQ(ext->status_code().code(), kPlanningErrorCode);
@@ -190,23 +197,24 @@ TEST(MoveItPlanMotionSkillTest,
   pt1.positions = {0.2, -1.40, 1.30, -1.20, 1.50, 0.1};
   ok_res.trajectory.points = {pt0, pt1};
 
-  auto skill_res_or = BuildSkillResult(ok_res);
-  ASSERT_TRUE(skill_res_or.ok());
-  ASSERT_EQ((*skill_res_or)->path().waypoints_size(), 2);
-  ASSERT_EQ((*skill_res_or)->joint_names_size(), 6);
-  EXPECT_EQ((*skill_res_or)->joint_names(0), "shoulder_pan_joint");
-  EXPECT_EQ((*skill_res_or)->joint_names(5), "wrist_3_joint");
-  ASSERT_EQ((*skill_res_or)->path().waypoints(0).joints_size(), 6);
-  EXPECT_DOUBLE_EQ((*skill_res_or)->path().waypoints(0).joints(0), 0.0);
-  EXPECT_DOUBLE_EQ((*skill_res_or)->path().waypoints(0).joints(1), -1.57);
-  EXPECT_DOUBLE_EQ((*skill_res_or)->path().waypoints(0).joints(2), 1.57);
-  EXPECT_DOUBLE_EQ((*skill_res_or)->path().waypoints(0).joints(3), -1.57);
-  EXPECT_DOUBLE_EQ((*skill_res_or)->path().waypoints(0).joints(4), 1.57);
-  EXPECT_DOUBLE_EQ((*skill_res_or)->path().waypoints(0).joints(5), 0.0);
-  ASSERT_EQ((*skill_res_or)->path().waypoints(1).joints_size(), 6);
-  EXPECT_DOUBLE_EQ((*skill_res_or)->path().waypoints(1).joints(0), 0.2);
-  EXPECT_DOUBLE_EQ((*skill_res_or)->path().waypoints(1).joints(5), 0.1);
-  EXPECT_DOUBLE_EQ((*skill_res_or)->planning_time_sec(), 0.12);
+  const absl::StatusOr<std::unique_ptr<MoveItPlanMotionResult>> skill_res =
+      BuildSkillResult(ok_res);
+  ASSERT_TRUE(skill_res.ok());
+  ASSERT_EQ((*skill_res)->path().waypoints_size(), 2);
+  ASSERT_EQ((*skill_res)->joint_names_size(), 6);
+  EXPECT_EQ((*skill_res)->joint_names(0), "shoulder_pan_joint");
+  EXPECT_EQ((*skill_res)->joint_names(5), "wrist_3_joint");
+  ASSERT_EQ((*skill_res)->path().waypoints(0).joints_size(), 6);
+  EXPECT_DOUBLE_EQ((*skill_res)->path().waypoints(0).joints(0), 0.0);
+  EXPECT_DOUBLE_EQ((*skill_res)->path().waypoints(0).joints(1), -1.57);
+  EXPECT_DOUBLE_EQ((*skill_res)->path().waypoints(0).joints(2), 1.57);
+  EXPECT_DOUBLE_EQ((*skill_res)->path().waypoints(0).joints(3), -1.57);
+  EXPECT_DOUBLE_EQ((*skill_res)->path().waypoints(0).joints(4), 1.57);
+  EXPECT_DOUBLE_EQ((*skill_res)->path().waypoints(0).joints(5), 0.0);
+  ASSERT_EQ((*skill_res)->path().waypoints(1).joints_size(), 6);
+  EXPECT_DOUBLE_EQ((*skill_res)->path().waypoints(1).joints(0), 0.2);
+  EXPECT_DOUBLE_EQ((*skill_res)->path().waypoints(1).joints(5), 0.1);
+  EXPECT_DOUBLE_EQ((*skill_res)->planning_time_sec(), 0.12);
 }
 
 }  // namespace
