@@ -2,5 +2,5 @@ repositories:
   sdk-ros:
     type: git
     url: https://github.com/intrinsic-ai/sdk-ros.git
-    # v1.35.20260720
-    version: fc1fce076cb381a26e5bf6a4fcc3ba50e38c231c
+    # main branch on commit f55424c
+    version: f55424c9f7ebff70ffe180e2a2e11a5dd0be63f5
