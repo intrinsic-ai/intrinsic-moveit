@@ -48,7 +48,7 @@ struct RobotConfigTestCase {
 };
 
 const std::array<RobotConfigTestCase, 2> kMultiCellTestCases = {{
-    {"omts", 0.14, 0.425, 3.1415927},
+    {"omts", 0.204, 0.425, 3.1415927},
     {"lab_bb_01", 0.128, 0.24355, 6.2831853},
 }};
 
@@ -254,6 +254,8 @@ TEST_P(RobotConfigsModelTest, SemanticKinematicsAndCollisionInvariantsHold) {
                                        allowed_type));
   EXPECT_FALSE(acm.getAllowedCollision("upper_arm_link",
                                        "hande_hande_base_link", allowed_type));
+  EXPECT_FALSE(acm.getAllowedCollision("forearm_link", "camera_mount_link",
+                                       allowed_type));
   if (tc.config_name == "lab_bb_01") {
     EXPECT_FALSE(
         acm.getAllowedCollision("forearm_link", "wrist_2_link", allowed_type));

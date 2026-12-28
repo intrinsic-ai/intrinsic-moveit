@@ -78,4 +78,36 @@ limitations under the License.
     <child link="orbbec_camera_link"/>
   </joint>
 
+  <!--
+    Orbbec ISO-50 camera mount collision geometry matching intrinsic-omts
+    models/orbbec_iso50_mount/orbbec_iso50_mount.sdf and
+    configs/lab_bb_01/camera_mount.updates.pbtxt.
+  -->
+  <link name="camera_mount_link">
+    <collision name="flange_disc_collision">
+      <origin xyz="0 0 0.0075" rpy="0 0 0"/>
+      <geometry>
+        <cylinder radius="0.0315" length="0.015"/>
+      </geometry>
+    </collision>
+    <collision name="arm_collision">
+      <origin xyz="0 -0.036 0.005" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.036 0.026 0.010"/>
+      </geometry>
+    </collision>
+    <collision name="camera_ear_collision">
+      <origin xyz="0 -0.0515 0.010" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.095 0.005 0.020"/>
+      </geometry>
+    </collision>
+  </link>
+
+  <joint name="flange_to_camera_mount" type="fixed">
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <parent link="flange"/>
+    <child link="camera_mount_link"/>
+  </joint>
+
 </robot>

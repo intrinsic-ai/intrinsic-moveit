@@ -51,6 +51,7 @@ REQUIRED_LINKS = {
     'hande_hande_finger_link_r',
     'orbbec_camera_link',
     'orbbec_camera_mesh_centroid_frame',
+    'camera_mount_link',
 }
 
 REQUIRED_JOINTS = {
@@ -64,6 +65,7 @@ REQUIRED_JOINTS = {
     'hande_right_finger_joint',
     'flange_to_hande',
     'flange_to_orbbec_camera',
+    'flange_to_camera_mount',
 }
 
 
@@ -108,8 +110,88 @@ def test_xacro_renders_expected_links_joints_and_meshes(config_name: str):
         assert mesh_file.stat().st_size > 0, f'Empty mesh file: {mesh_file}'
 
 
+def _assert_finite_floats(attr_value: str, expected_len: int) -> list[float]:
+    values = _parse_floats(attr_value)
+    assert len(values) == expected_len
+    assert all(math.isfinite(v) for v in values)
+    return values
+
+
+def _assert_valid_primitive_collider(
+    collider: ET.Element, allowed_shapes: set[str]
+) -> None:
+    origin = collider.find('origin')
+    assert origin is not None
+    _assert_finite_floats(origin.attrib['xyz'], 3)
+
+    geometry = collider.find('geometry')
+    assert geometry is not None
+    shapes = list(geometry)
+    assert len(shapes) == 1
+    shape = shapes[0]
+    assert shape.tag in allowed_shapes
+
+    if shape.tag == 'box':
+        dims = _assert_finite_floats(shape.attrib['size'], 3)
+        assert all(d > 0.0 for d in dims)
+    elif shape.tag == 'cylinder':
+        radius = float(shape.attrib['radius'])
+        length = float(shape.attrib['length'])
+        assert math.isfinite(radius)
+        assert radius > 0.0
+        assert math.isfinite(length)
+        assert length > 0.0
+    else:
+        raise AssertionError(f'Unsupported primitive shape: {shape.tag}')
+
+
+@pytest.mark.parametrize('config_name', ['omts', 'lab_bb_01'])
+def test_hande_finger_box_colliders(config_name: str):
+    """Hand-E finger links use the four primitive box colliders."""
+    _, root = _render_urdf(config_name)
+    links_by_name = {el.attrib['name']: el for el in root.findall('link')}
+    expected_names = {
+        'collision_finger_tip',
+        'collision_finger_stem',
+        'collision_finger_mount',
+        'collision_rack',
+    }
+    for finger_link in ('hande_hande_finger_link_l', 'hande_hande_finger_link_r'):
+        colliders = {
+            c.attrib['name']: c
+            for c in links_by_name[finger_link].findall('collision')
+        }
+        assert set(colliders) == expected_names
+        for collider in colliders.values():
+            _assert_valid_primitive_collider(collider, {'box'})
+
+
+@pytest.mark.parametrize('config_name', ['omts', 'lab_bb_01'])
+def test_camera_mount_attaches_to_flange_with_valid_colliders(config_name: str):
+    """Camera mount attaches to flange with positive primitive collision geometry."""
+    _, root = _render_urdf(config_name)
+    joints = {j.attrib['name']: j for j in root.findall('joint')}
+    mount_joint = joints['flange_to_camera_mount']
+    assert mount_joint.attrib['type'] == 'fixed'
+    assert mount_joint.find('parent').attrib['link'] == 'flange'
+    assert mount_joint.find('child').attrib['link'] == 'camera_mount_link'
+    mount_origin = mount_joint.find('origin')
+    assert mount_origin is not None
+    _assert_finite_floats(mount_origin.attrib['xyz'], 3)
+    _assert_finite_floats(mount_origin.attrib['rpy'], 3)
+
+    links = {link.attrib['name']: link for link in root.findall('link')}
+    mount_collisions = links['camera_mount_link'].findall('collision')
+    assert len(mount_collisions) > 0
+    collider_names = [c.attrib.get('name', '') for c in mount_collisions]
+    assert all(collider_names)
+    assert len(set(collider_names)) == len(collider_names)
+    for collider in mount_collisions:
+        _assert_valid_primitive_collider(collider, {'box', 'cylinder'})
+
+
 def test_omts_preserves_existing_offsets_and_ur5e_kinematics():
-    """OMTS URDF keeps existing flange (z=0.0), TCP (z=0.14), and UR5e dimensions."""
+    """OMTS URDF keeps 64 mm FT spacer flange offset, TCP (z=0.14), and UR5e dimensions."""
     _, root = _render_urdf('omts')
     joints = {j.attrib['name']: j for j in root.findall('joint')}
 
@@ -117,7 +199,7 @@ def test_omts_preserves_existing_offsets_and_ur5e_kinematics():
     assert elbow_xyz == pytest.approx([0.425, 0.0, 0.0])
 
     flange_xyz = _parse_floats(joints['flange_to_hande'].find('origin').attrib['xyz'])
-    assert flange_xyz == pytest.approx([0.0, 0.0, 0.0])
+    assert flange_xyz == pytest.approx([0.0, 0.0, 0.064])
 
     tcp_xyz = _parse_floats(
         joints['hande_attach_tool_frame'].find('origin').attrib['xyz']
