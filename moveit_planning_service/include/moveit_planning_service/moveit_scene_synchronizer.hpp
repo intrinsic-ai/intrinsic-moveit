@@ -3,12 +3,16 @@
 #ifndef MOVEIT_PLANNING_SERVICE_MOVEIT_SCENE_SYNCHRONIZER_HPP_
 #define MOVEIT_PLANNING_SERVICE_MOVEIT_SCENE_SYNCHRONIZER_HPP_
 
+#include <geometric_shapes/shapes.h>
+
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <vector>
 
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "flowstate_ros_bridge/world.hpp"
 #include "geometry_msgs/msg/transform_stamped.hpp"
 #include "rclcpp/rclcpp.hpp"
@@ -40,7 +44,12 @@ struct MoveitSceneSynchronizerConfig {
  */
 class MoveitSceneSynchronizer {
  public:
+  using GltfFetcher = std::function<absl::StatusOr<std::string>(
+      const std::string& exact_geometry_ref,
+      const std::string& renderable_ref)>;
+
   MoveitSceneSynchronizer();
+  explicit MoveitSceneSynchronizer(GltfFetcher gltf_fetcher);
   ~MoveitSceneSynchronizer();
 
   /**
@@ -95,6 +104,14 @@ class MoveitSceneSynchronizer {
    */
   void updateCollisionObjects(
       const std::vector<geometry_msgs::msg::TransformStamped>& transforms);
+
+  /**
+   * @brief Returns a cached parsed collision shape for the given
+   * GeometryService references, fetching and parsing the GLB payload on cache
+   * miss.
+   */
+  absl::StatusOr<shapes::ShapeConstPtr> getOrFetchCollisionShape(
+      const std::string& exact_geometry_ref, const std::string& renderable_ref);
 
   /**
    * @brief Returns the number of collision objects currently tracked.
