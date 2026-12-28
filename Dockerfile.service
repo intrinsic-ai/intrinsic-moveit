@@ -159,7 +159,7 @@ RUN sed --in-place \
         --expression '$iexport ROS_HOME=/tmp' \
         /ros_entrypoint.sh \
     && sed --in-place \
-        --expression '$iexport ZENOH_CONFIG_OVERRIDE='\'connect/endpoints=[\"tcp/zenoh-router.app-intrinsic-base.svc.cluster.local:7447\"]\''' \
+        --expression '$iexport ZENOH_CONFIG_OVERRIDE="${ZENOH_CONFIG_OVERRIDE:-connect/endpoints=[\"tcp/zenoh-router.app-intrinsic-base.svc.cluster.local:7447\"]}"' \
         /ros_entrypoint.sh
 
-CMD bash -c "ros2 launch ${ROS_PACKAGE_NAME} service.launch.py"
+CMD ["bash", "-c", "exec ros2 launch ${ROS_PACKAGE_NAME} service.launch.py"]

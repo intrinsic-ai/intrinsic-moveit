@@ -14,6 +14,7 @@
 
 """Shared MoveIt planning service launch builder parameterized by workcell."""
 
+import copy
 import os
 
 from ament_index_python.packages import get_package_share_directory
@@ -108,12 +109,34 @@ def generate_robot_service_launch_description(
     robot_name: str, moveit_config_package: str
 ) -> LaunchDescription:
     """Build the MoveIt planning service LaunchDescription for a workcell."""
-    moveit_config = MoveItConfigsBuilder(
-        robot_name, package_name=moveit_config_package
-    ).to_moveit_configs()
+    moveit_config = (
+        MoveItConfigsBuilder(robot_name, package_name=moveit_config_package)
+        .planning_pipelines(
+            default_planning_pipeline="ompl",
+            pipelines=["ompl", "pilz_industrial_motion_planner"],
+        )
+        .to_moveit_configs()
+    )
+
+    moveit_dict = moveit_config.to_dict()
+    motion_ompl_config = copy.deepcopy(moveit_dict.get("ompl", {}))
+    ur_cfg = motion_ompl_config.get("ur_manipulator")
+    if isinstance(ur_cfg, dict):
+        ur_cfg["longest_valid_segment_fraction"] = 0.0005
+    else:
+        motion_ompl_config["ur_manipulator"] = {
+            "longest_valid_segment_fraction": 0.0005
+        }
+    moveit_dict["motion_ompl"] = motion_ompl_config
 
     planning_params = [
-        moveit_config.to_dict(),
+        moveit_dict,
+        {
+            # Disable ValidateSolution contact markers so Preview stays silent.
+            "motion_ompl.display_contacts_topic": "",
+            "ompl.display_contacts_topic": "",
+            "pilz_industrial_motion_planner.display_contacts_topic": "",
+        },
         {
             "intrinsic_core_ingress_address": ParameterValue(
                 LaunchConfiguration("intrinsic_core_ingress_address"),
