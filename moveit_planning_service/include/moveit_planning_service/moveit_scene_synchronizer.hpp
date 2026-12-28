@@ -5,6 +5,7 @@
 
 #include <geometric_shapes/shapes.h>
 
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -43,7 +44,12 @@ struct MoveitSceneSynchronizerConfig {
  */
 class MoveitSceneSynchronizer {
  public:
+  using GltfFetcher = std::function<absl::StatusOr<std::string>(
+      const std::string& exact_geometry_ref,
+      const std::string& renderable_ref)>;
+
   MoveitSceneSynchronizer();
+  explicit MoveitSceneSynchronizer(GltfFetcher gltf_fetcher);
   ~MoveitSceneSynchronizer();
 
   /**

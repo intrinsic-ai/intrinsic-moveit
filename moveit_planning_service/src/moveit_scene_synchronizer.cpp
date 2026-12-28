@@ -38,6 +38,7 @@ struct MoveitSceneSynchronizer::Data
 
   rclcpp::Node::SharedPtr node_;
   std::shared_ptr<flowstate_ros_bridge::World> world_;
+  MoveitSceneSynchronizer::GltfFetcher gltf_fetcher_ ABSL_GUARDED_BY(mutex_);
 
   std::shared_ptr<intrinsic::Subscription> tf_sub_;
 
@@ -53,9 +54,10 @@ struct MoveitSceneSynchronizer::Data
   // Maps mesh_id to parsed collision shape (shared with FCLShapeCache).
   absl::flat_hash_map<std::string, shapes::ShapeConstPtr> renderables_collision_
       ABSL_GUARDED_BY(mutex_);
-  // Maps "<exact_geometry_ref>|<renderable_ref>" to parsed collision shape.
-  absl::flat_hash_map<std::string, shapes::ShapeConstPtr> parsed_shapes_cache_
-      ABSL_GUARDED_BY(mutex_);
+  // Maps (exact_geometry_ref, renderable_ref) to parsed collision shape.
+  absl::flat_hash_map<std::pair<std::string, std::string>,
+                      shapes::ShapeConstPtr>
+      parsed_shapes_cache_ ABSL_GUARDED_BY(mutex_);
   // Maps mesh_id to primitive shape data
   absl::flat_hash_map<std::string, shape_msgs::msg::SolidPrimitive>
       primitives_collision_ ABSL_GUARDED_BY(mutex_);
@@ -98,6 +100,12 @@ struct MoveitSceneSynchronizer::Data
 ///=============================================================================
 MoveitSceneSynchronizer::MoveitSceneSynchronizer()
     : data_(std::make_shared<Data>()) {}
+
+MoveitSceneSynchronizer::MoveitSceneSynchronizer(GltfFetcher gltf_fetcher)
+    : data_(std::make_shared<Data>()) {
+  absl::MutexLock lock(&data_->mutex_);
+  data_->gltf_fetcher_ = std::move(gltf_fetcher);
+}
 
 MoveitSceneSynchronizer::~MoveitSceneSynchronizer() {
   if (data_) {
@@ -361,7 +369,7 @@ void MoveitSceneSynchronizer::updateCollisionObjects(
 absl::StatusOr<shapes::ShapeConstPtr>
 MoveitSceneSynchronizer::getOrFetchCollisionShape(
     const std::string& exact_geometry_ref, const std::string& renderable_ref) {
-  if (!data_ || !data_->world_) {
+  if (!data_) {
     return absl::FailedPreconditionError(
         "MoveitSceneSynchronizer is not initialized with a World client.");
   }
@@ -371,12 +379,18 @@ MoveitSceneSynchronizer::getOrFetchCollisionShape(
 absl::StatusOr<shapes::ShapeConstPtr>
 MoveitSceneSynchronizer::Data::getOrFetchCollisionShape(
     const std::string& exact_geometry_ref, const std::string& renderable_ref) {
-  if (!world_) {
-    return absl::FailedPreconditionError("World client is not initialized.");
-  }
-  const std::string cache_key = exact_geometry_ref + "|" + renderable_ref;
+  const std::pair<std::string, std::string> cache_key(exact_geometry_ref,
+                                                      renderable_ref);
+  MoveitSceneSynchronizer::GltfFetcher fetcher;
+  std::shared_ptr<flowstate_ros_bridge::World> world;
   {
     absl::MutexLock lock(&mutex_);
+    fetcher = gltf_fetcher_;
+    world = world_;
+    if (!fetcher && !world) {
+      return absl::FailedPreconditionError(
+          "MoveitSceneSynchronizer is not initialized with a World client.");
+    }
     if (auto it = parsed_shapes_cache_.find(cache_key);
         it != parsed_shapes_cache_.end()) {
       return it->second;
@@ -384,7 +398,8 @@ MoveitSceneSynchronizer::Data::getOrFetchCollisionShape(
   }
 
   const absl::StatusOr<std::string> gltf =
-      world_->GetGltf(exact_geometry_ref, renderable_ref);
+      fetcher ? fetcher(exact_geometry_ref, renderable_ref)
+              : world->GetGltf(exact_geometry_ref, renderable_ref);
   if (!gltf.ok()) {
     return gltf.status();
   }
@@ -397,7 +412,8 @@ MoveitSceneSynchronizer::Data::getOrFetchCollisionShape(
   }
 
   absl::MutexLock lock(&mutex_);
-  auto [it, _] = parsed_shapes_cache_.emplace(cache_key, std::move(shape));
+  const auto it =
+      parsed_shapes_cache_.emplace(cache_key, std::move(shape)).first;
   return it->second;
 }
 
