@@ -256,8 +256,6 @@ TEST_P(RobotConfigsModelTest, SemanticKinematicsAndCollisionInvariantsHold) {
                                        "hande_hande_base_link", allowed_type));
   EXPECT_FALSE(acm.getAllowedCollision("forearm_link", "camera_mount_link",
                                        allowed_type));
-  EXPECT_FALSE(
-      acm.getAllowedCollision("forearm_link", "camera_mount_link", allowed_type));
   if (tc.config_name == "lab_bb_01") {
     EXPECT_FALSE(
         acm.getAllowedCollision("forearm_link", "wrist_2_link", allowed_type));
