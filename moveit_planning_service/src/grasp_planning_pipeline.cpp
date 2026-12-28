@@ -71,10 +71,15 @@ const mtc::SolutionBase* findSubSolution(const mtc::SolutionBase* s,
 GraspPlanningPipeline::GraspPlanningPipeline(
     rclcpp::Node::SharedPtr node,
     PlanningSceneClient::SharedPtr planning_scene_client,
-    moveit::core::RobotModelConstPtr robot_model)
+    moveit::core::RobotModelConstPtr robot_model,
+    std::shared_ptr<robot_model_loader::RobotModelLoader> robot_model_loader)
     : node_(std::move(node)),
       planning_scene_client_(std::move(planning_scene_client)),
+      robot_model_loader_(std::move(robot_model_loader)),
       robot_model_(std::move(robot_model)) {
+  if (!robot_model_ && robot_model_loader_) {
+    robot_model_ = robot_model_loader_->getModel();
+  }
   if (!robot_model_ && node_ && node_->has_parameter("robot_description")) {
     try {
       robot_model_loader_ =
@@ -91,18 +96,16 @@ GraspPlanningPipeline::GraspPlanningPipeline(
 }
 
 moveit::core::RobotModelConstPtr GraspPlanningPipeline::GetRobotModel() {
+  std::lock_guard<std::mutex> lock(robot_model_mutex_);
   if (!robot_model_ && node_) {
-    std::lock_guard<std::mutex> lock(robot_model_mutex_);
-    if (!robot_model_) {
-      try {
-        robot_model_loader_ =
-            std::make_shared<robot_model_loader::RobotModelLoader>(
-                node_, "robot_description");
-        robot_model_ = robot_model_loader_->getModel();
-      } catch (const std::exception& e) {
-        RCLCPP_ERROR(node_->get_logger(), "Failed to load RobotModel: %s",
-                     e.what());
-      }
+    try {
+      robot_model_loader_ =
+          std::make_shared<robot_model_loader::RobotModelLoader>(
+              node_, "robot_description");
+      robot_model_ = robot_model_loader_->getModel();
+    } catch (const std::exception& e) {
+      RCLCPP_ERROR(node_->get_logger(), "Failed to load RobotModel: %s",
+                   e.what());
     }
   }
   return robot_model_;

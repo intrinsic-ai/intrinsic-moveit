@@ -99,5 +99,14 @@ TEST_F(MoveitSceneSynchronizerTest, InitializeFailsWithNullNodeOrWorldClient) {
   EXPECT_FALSE(synchronizer.initialize(node, nullptr, config));
 }
 
+TEST_F(MoveitSceneSynchronizerTest,
+       GetOrFetchCollisionShapeReturnsFailedPreconditionWhenUninitialized) {
+  MoveitSceneSynchronizer synchronizer;
+  const auto shape_or = synchronizer.getOrFetchCollisionShape(
+      "exact-geometry-ref", "renderable-ref");
+  EXPECT_FALSE(shape_or.ok());
+  EXPECT_EQ(shape_or.status().code(), absl::StatusCode::kFailedPrecondition);
+}
+
 }  // namespace
 }  // namespace moveit_planning_service

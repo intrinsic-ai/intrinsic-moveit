@@ -3,6 +3,7 @@
 #include "moveit_planning_service/moveit_scene_synchronizer.hpp"
 
 #include <geometric_shapes/mesh_operations.h>
+#include <geometric_shapes/shape_operations.h>
 
 #include <algorithm>
 #include <cmath>
@@ -49,8 +50,11 @@ struct MoveitSceneSynchronizer::Data
   std::shared_ptr<rclcpp::Service<std_srvs::srv::Trigger>>
       sync_collision_objects_srv_;
 
-  // Maps mesh_id to glTF binary data for a collision mesh
-  absl::flat_hash_map<std::string, std::vector<uint8_t>> renderables_collision_
+  // Maps mesh_id to parsed collision shape (shared with FCLShapeCache).
+  absl::flat_hash_map<std::string, shapes::ShapeConstPtr> renderables_collision_
+      ABSL_GUARDED_BY(mutex_);
+  // Maps "<exact_geometry_ref>|<renderable_ref>" to parsed collision shape.
+  absl::flat_hash_map<std::string, shapes::ShapeConstPtr> parsed_shapes_cache_
       ABSL_GUARDED_BY(mutex_);
   // Maps mesh_id to primitive shape data
   absl::flat_hash_map<std::string, shape_msgs::msg::SolidPrimitive>
@@ -80,6 +84,8 @@ struct MoveitSceneSynchronizer::Data
   absl::flat_hash_map<std::string, rclcpp::Time> last_published_collision_time_
       ABSL_GUARDED_BY(mutex_);
 
+  absl::StatusOr<shapes::ShapeConstPtr> getOrFetchCollisionShape(
+      const std::string& exact_geometry_ref, const std::string& renderable_ref);
   absl::Status FetchAndSynchronizeCollisionObjects(
       std::optional<std::vector<std::string>> object_names);
   void addCollisionObjectsToScene(
@@ -352,6 +358,49 @@ void MoveitSceneSynchronizer::updateCollisionObjects(
   }
 }
 
+absl::StatusOr<shapes::ShapeConstPtr>
+MoveitSceneSynchronizer::getOrFetchCollisionShape(
+    const std::string& exact_geometry_ref, const std::string& renderable_ref) {
+  if (!data_ || !data_->world_) {
+    return absl::FailedPreconditionError(
+        "MoveitSceneSynchronizer is not initialized with a World client.");
+  }
+  return data_->getOrFetchCollisionShape(exact_geometry_ref, renderable_ref);
+}
+
+absl::StatusOr<shapes::ShapeConstPtr>
+MoveitSceneSynchronizer::Data::getOrFetchCollisionShape(
+    const std::string& exact_geometry_ref, const std::string& renderable_ref) {
+  if (!world_) {
+    return absl::FailedPreconditionError("World client is not initialized.");
+  }
+  const std::string cache_key = exact_geometry_ref + "|" + renderable_ref;
+  {
+    absl::MutexLock lock(&mutex_);
+    if (auto it = parsed_shapes_cache_.find(cache_key);
+        it != parsed_shapes_cache_.end()) {
+      return it->second;
+    }
+  }
+
+  const absl::StatusOr<std::string> gltf =
+      world_->GetGltf(exact_geometry_ref, renderable_ref);
+  if (!gltf.ok()) {
+    return gltf.status();
+  }
+
+  shapes::ShapeConstPtr shape(
+      shapes::createMeshFromBinary(gltf->data(), gltf->size(), "glb"));
+  if (!shape) {
+    return absl::InternalError(
+        "Failed to parse GLB collision mesh from GeometryService.");
+  }
+
+  absl::MutexLock lock(&mutex_);
+  auto [it, _] = parsed_shapes_cache_.emplace(cache_key, std::move(shape));
+  return it->second;
+}
+
 ///=============================================================================
 absl::Status MoveitSceneSynchronizer::Data::FetchAndSynchronizeCollisionObjects(
     std::optional<std::vector<std::string>> object_names) {
@@ -437,30 +486,23 @@ absl::Status MoveitSceneSynchronizer::Data::FetchAndSynchronizeCollisionObjects(
           const auto& geometry = transformed_geometry.geometry();
           if (geometry.has_geo_ref()) {
             const auto& geo_ref = geometry.geo_ref();
-            bool should_fetch = false;
+            bool has_shape = false;
             {
               absl::MutexLock lock(&mutex_);
-              should_fetch =
-                  !renderables_collision_.contains(collision_mesh_id);
+              has_shape = renderables_collision_.contains(collision_mesh_id);
             }
 
-            if (should_fetch) {
-              const absl::StatusOr<std::string> gltf = world_->GetGltf(
-                  geo_ref.exact_geometry_ref(), geo_ref.renderable_ref());
-              if (!gltf.ok()) {
+            if (!has_shape) {
+              const absl::StatusOr<shapes::ShapeConstPtr> shape_or =
+                  getOrFetchCollisionShape(geo_ref.exact_geometry_ref(),
+                                           geo_ref.renderable_ref());
+              if (!shape_or.ok()) {
                 LOG(ERROR) << "Unable to fetch collision mesh for "
-                           << tf_frame_name << ": " << gltf.status();
+                           << tf_frame_name << ": " << shape_or.status();
                 continue;
               }
-
-              std::vector<uint8_t> gltf_data(gltf->begin(), gltf->end());
-
-              LOG(INFO) << "Fetched collision mesh (" << gltf_data.size()
-                        << " bytes) for " << tf_frame_name;
-
               absl::MutexLock lock(&mutex_);
-              renderables_collision_.emplace(collision_mesh_id,
-                                             std::move(gltf_data));
+              renderables_collision_.emplace(collision_mesh_id, *shape_or);
             }
 
             {
@@ -566,8 +608,8 @@ void MoveitSceneSynchronizer::Data::addCollisionObjectsToScene(
 
   struct ObjectCollisionData {
     std::string tf_frame_name;
-    std::vector<std::pair<std::vector<uint8_t>, geometry_msgs::msg::Pose>>
-        gltf_meshes;
+    std::vector<std::pair<shapes::ShapeConstPtr, geometry_msgs::msg::Pose>>
+        collision_shapes;
     std::vector<
         std::pair<shape_msgs::msg::SolidPrimitive, geometry_msgs::msg::Pose>>
         primitives;
@@ -605,7 +647,8 @@ void MoveitSceneSynchronizer::Data::addCollisionObjectsToScene(
 
         if (auto it_mesh = renderables_collision_.find(mesh_id);
             it_mesh != renderables_collision_.end()) {
-          obj_data.gltf_meshes.emplace_back(it_mesh->second, relative_pose);
+          obj_data.collision_shapes.emplace_back(it_mesh->second,
+                                                 relative_pose);
         } else if (auto it_prim = primitives_collision_.find(mesh_id);
                    it_prim != primitives_collision_.end()) {
           obj_data.primitives.emplace_back(it_prim->second, relative_pose);
@@ -626,31 +669,16 @@ void MoveitSceneSynchronizer::Data::addCollisionObjectsToScene(
     collision_obj.operation = moveit_msgs::msg::CollisionObject::ADD;
     collision_obj.pose.orientation.w = 1.0;
 
-    for (const auto& [gltf_data, relative_pose] : obj_data.gltf_meshes) {
-      std::unique_ptr<shapes::Mesh> shape_mesh(shapes::createMeshFromBinary(
-          reinterpret_cast<const char*>(gltf_data.data()), gltf_data.size(),
-          "glb"));
-      if (shape_mesh) {
-        shape_msgs::msg::Mesh mesh_msg;
-        mesh_msg.vertices.resize(shape_mesh->vertex_count);
-        for (unsigned int i = 0; i < shape_mesh->vertex_count; ++i) {
-          mesh_msg.vertices[i].x = shape_mesh->vertices[3 * i];
-          mesh_msg.vertices[i].y = shape_mesh->vertices[3 * i + 1];
-          mesh_msg.vertices[i].z = shape_mesh->vertices[3 * i + 2];
+    for (const auto& [shape, relative_pose] : obj_data.collision_shapes) {
+      shapes::ShapeMsg shape_msg;
+      if (shape && shapes::constructMsgFromShape(shape.get(), shape_msg)) {
+        if (const auto* mesh_msg =
+                boost::get<shape_msgs::msg::Mesh>(&shape_msg)) {
+          collision_obj.meshes.push_back(*mesh_msg);
+          collision_obj.mesh_poses.push_back(relative_pose);
         }
-        mesh_msg.triangles.resize(shape_mesh->triangle_count);
-        for (unsigned int i = 0; i < shape_mesh->triangle_count; ++i) {
-          mesh_msg.triangles[i].vertex_indices[0] =
-              shape_mesh->triangles[3 * i];
-          mesh_msg.triangles[i].vertex_indices[1] =
-              shape_mesh->triangles[3 * i + 1];
-          mesh_msg.triangles[i].vertex_indices[2] =
-              shape_mesh->triangles[3 * i + 2];
-        }
-        collision_obj.meshes.push_back(mesh_msg);
-        collision_obj.mesh_poses.push_back(relative_pose);
       } else {
-        LOG(ERROR) << "Failed to convert glTF mesh for "
+        LOG(ERROR) << "Failed to convert collision shape for "
                    << obj_data.tf_frame_name;
       }
     }
