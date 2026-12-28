@@ -33,7 +33,16 @@ When deployed with [Intrinsic Open Machine Tending Solution (`intrinsic-omts`)](
 > [!IMPORTANT]
 > To use MoveIt motion planning (`--motion_planner=moveit`) before the next
 > release, build and sideload `moveit_planning_service.bundle.tar` and
-> `moveit_plan_motion_skill.bundle.tar` via `Makefile` and `inctl asset install`.
+> `moveit_plan_motion_skill.bundle.tar` from the repository root (the `make`
+> targets download `./bin/inbuild` and `./bin/inctl` and write the bundles into
+> `./images/`):
+
+```bash
+cp .env.template .env  # set SDK_VERSION and ROS_DISTRO (keep placeholder org/cluster for local builds)
+make moveit_planning_service.bundle.tar moveit_plan_motion_skill.bundle.tar
+./bin/inctl asset install --address=localhost:17080 ./images/moveit_planning_service.bundle.tar
+./bin/inctl asset install --address=localhost:17080 ./images/moveit_plan_motion_skill.bundle.tar
+```
 
 Verify that the service pod is running with:
 
@@ -115,15 +124,7 @@ colcon build --cmake-args -DCMAKE_BUILD_TYPE=Release --symlink-install \
   --packages-up-to moveit_planning_service moveit_plan_motion_skill moveit_plan_grasp_skill
 ```
 
-To build release `.bundle.tar` artifacts into `./images/`:
-
-```bash
-cd ~/ws_intrinsic_moveit/src/intrinsic-moveit
-cp .env.template .env  # set SDK_VERSION, ROS_DISTRO=lyrical, and placeholder INTRINSIC_ORGANIZATION/INTRINSIC_CLUSTER
-make moveit_planning_service.bundle.tar \
-  moveit_plan_motion_skill.bundle.tar \
-  moveit_plan_grasp_skill.bundle.tar
-```
+To package `.bundle.tar` artifacts into `./images/`, run the `make` targets shown in [Deployment & RViz Visualization on Intrinsic Core](#deployment--rviz-visualization-on-intrinsic-core) from `~/ws_intrinsic_moveit/src/intrinsic-moveit` (add `moveit_plan_grasp_skill.bundle.tar` to also rebuild the grasp skill bundle).
 
 ### 3. Running `moveit_planning_service` from Source
 
@@ -265,8 +266,8 @@ sudo ln -s /usr/lib/x86_64-linux-gnu/libxml2.so.16 /usr/lib/x86_64-linux-gnu/lib
 
 1. **Unified Service Process**: `moveit_planning_service` hosts planning engines (`move_group`, `moveit_planning_node`), in-process World synchronization (`MoveitSceneSynchronizer`), and health reporting (`status_monitor`), eliminating multi-process IPC and startup race conditions. When deployed in a cluster, `service.launch.py` reads `MoveItPlanningServiceConfig.robot_config` (`"omts"` or `"lab_bb_01"`, defaulting to `"omts"`) from `/etc/intrinsic/runtime_config.pb` to select the workcell URDF and MoveIt configuration.
 2. **In-Process Scene Synchronization & Upstream Bridge**: `PublishStaticTransforms` broadcasts static root/base transforms (`world -> root`, `ur_module/base_link -> base_link`) and `MoveitSceneSynchronizer` converts World glTF meshes and primitives into MoveIt collision objects, while upstream `flowstate_ros_bridge` streams `/joint_states` and `/tf` transforms.
-3. **Planning Endpoints**: `moveit_planning_node` exposes the `motion_planning/plan_motion` and `grasp_planning/plan_grasps` ROS 2 actions on a shared `RobotModelLoader`. `MotionPlanningPipeline` serves motion goals on a bounded worker pool, builds isolated per-request `PlanningScene::diff()` snapshots directly from `ObjectWorld` `world_id` (preview-safe), enforces live `ObjectWorld` `joint_application_limits`, runs dense collision validation on Pilz paths, and cancels requests via per-context `PlanningContextPtr::terminate()` without aborting concurrent MTC grasp stages.
-4. **Skill Execution**: Sideloaded C++ skills (`moveit_plan_motion_skill` and `moveit_plan_grasp_skill`) communicate with the planning service over Zenoh/ROS 2 and return structured protobuf results. `moveit_plan_motion_skill` is stateless, resolves `tool_frame_offset` from `ObjectWorld`, and outputs a pure geometric `intrinsic_proto.motion_planning.v1.Path` in canonical ICON joint order for downstream time parameterization and execution.
+3. **Planning Endpoints**: `moveit_planning_node` exposes the `motion_planning/plan_motion` and `grasp_planning/plan_grasps` ROS 2 actions, leveraging MoveIt and MoveIt Task Constructor (`MTC`).
+4. **Skill Execution**: Sideloaded C++ skills (`moveit_plan_motion_skill` and `moveit_plan_grasp_skill`) communicate with the planning service over Zenoh/ROS 2 and return structured protobuf results. `moveit_plan_motion_skill` is stateless, resolves `tool_frame_offset` from `ObjectWorld`, and outputs a pure geometric trajectory `intrinsic_proto.motion_planning.v1.Path` for downstream time parameterization and execution by the ICON controller.
 
 ---
 
