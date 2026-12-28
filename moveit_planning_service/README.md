@@ -99,7 +99,7 @@ ros2 action send_goal /grasp_planning/plan_grasps \
 
 ### 3. Request Motion Planning (`/motion_planning/plan_motion`)
 
-The action accepts joint, Cartesian pose, or relative Cartesian pose targets (`target_type: 0|1|2`), selects OMPL, Pilz, or Cartesian interpolation (`motion_type: 0|1|2`), and returns a `trajectory_msgs/JointTrajectory` in canonical ICON joint order with timing and dynamics fields left empty (time parameterization runs downstream).
+The action accepts joint, Cartesian pose, or relative Cartesian pose targets (`target_type: 0|1|2`), selects OMPL, Pilz, or Cartesian interpolation (`motion_type: 0|1|2`), and returns a `trajectory_msgs/JointTrajectory` in canonical ICON joint order with timing and dynamics fields left empty (time parameterization runs downstream in another skill).
 
 ```bash
 ros2 action send_goal /motion_planning/plan_motion \
