@@ -29,9 +29,9 @@ Intrinsic Core is the primary supported environment. Licensed users can also dep
 
 ## Integration Testing
 
-Automated launch integration tests (`test_grasp_planning_integration.test.py` for `omts` and `test_grasp_planning_integration_lab_bb_01.test.py` for `lab_bb_01`) verify the grasp planning pipeline across both workcell configurations with mock hardware: starting the planning service, confirming the active URDF/SRDF model, adding multiple collision objects to the planning scene, and sending a multi-candidate goal to the `/grasp_planning/plan_grasps` action.
+Automated launch integration tests (`test_grasp_planning_integration.test.py` for `omts`, `test_grasp_planning_integration_lab_bb_01.test.py` for `lab_bb_01`, and `test_motion_planning_integration.test.py` for `/motion_planning/plan_motion`) and C++ unit tests (`motion_planning_pipeline_test`, `grasp_planning_pipeline_test`, `status_monitor_test`, and scene/transform tests) verify both motion and grasp planning pipelines with mock hardware.
 
-Run the integration test with colcon:
+Run the unit and integration tests with colcon:
 
 ```bash
 colcon test --packages-select moveit_planning_service --event-handlers console_direct+
@@ -97,17 +97,25 @@ ros2 action send_goal /grasp_planning/plan_grasps \
   --feedback
 ```
 
-### 3. Request Motion Planning (`/motion_planning/get_motion_plan`)
+### 3. Request Motion Planning (`/motion_planning/plan_motion`)
+
+The action accepts joint, Cartesian pose, or relative Cartesian pose targets (`target_type: 0|1|2`), selects OMPL, Pilz, or Cartesian interpolation (`motion_type: 0|1|2`), and returns a `trajectory_msgs/JointTrajectory` in canonical ICON joint order with timing and dynamics fields left empty (time parameterization runs downstream).
 
 ```bash
-ros2 service call /motion_planning/get_motion_plan moveit_msgs/srv/GetMotionPlan "{
-  motion_plan_request: {
-    group_name: 'ur_manipulator',
-    num_planning_attempts: 1,
-    allowed_planning_time: 5.0
-  }
-}"
+ros2 action send_goal /motion_planning/plan_motion \
+  moveit_planning_interfaces/action/PlanMotion \
+  "{group_name: 'ur_manipulator',
+    target_type: 0,
+    goal_joint_positions: [0.0, -1.5708, -1.5708, -1.5708, 1.5708, 0.0],
+    motion_type: 0,
+    timeout_sec: 5.0}" \
+  --feedback
 ```
+
+Expected Response:
+
+* `trajectory`: `trajectory_msgs/JointTrajectory` containing `joint_names` and `points[].positions` in canonical ICON joint order (empty velocities, accelerations, effort, and `time_from_start`).
+* `error_code.val`: `1` (`SUCCESS`).
 
 ---
 
@@ -148,7 +156,7 @@ Verify that MoveIt and the service endpoints are ready:
 ```text
 [INFO] [moveit_planning_node]: MoveIt Planning Service started.
 [INFO] [moveit_planning_node]: Ready to receive requests at:
-[INFO] [moveit_planning_node]:  - motion_planning/get_motion_plan
+[INFO] [moveit_planning_node]:  - motion_planning/plan_motion (action)
 [INFO] [moveit_planning_node]:  - grasp_planning/plan_grasps (action)
 [INFO] [moveit_planning_node]:  - ~/sync_collision_objects
 ```
@@ -163,7 +171,7 @@ If running without scene objects or bridge, set `expect_collision_objects:=false
 
 | Endpoint | Type | Description |
 | :--- | :--- | :--- |
-| `motion_planning/get_motion_plan` | `moveit_msgs/srv/GetMotionPlan` | Geometric trajectory planning endpoint |
+| `motion_planning/plan_motion` | `moveit_planning_interfaces/action/PlanMotion` | Isolated per-request geometric motion planning action with progress feedback and cancellation |
 | `grasp_planning/plan_grasps` | `moveit_planning_interfaces/action/PlanGrasps` | Multi-candidate MTC grasp-planning action with ranked results and progress feedback |
 | `~/sync_collision_objects` | `std_srvs/srv/Trigger` | In-process World collision scene synchronization endpoint |
 | `status_monitor` | `ServiceState` (gRPC) | Platform health and lifecycle service monitor |

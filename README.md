@@ -12,8 +12,8 @@ Intrinsic Core is the primary supported deployment environment, supporting the `
 ## Repository Structure
 
 * [`docs/`](./docs/): Deployment guides (e.g. [`flowstate_integration.md`](./docs/flowstate_integration.md)).
-* [`moveit_planning_service/`](./moveit_planning_service/): Consolidated ROS 2 planning service exposing motion planning through the `motion_planning/get_motion_plan` service and grasp planning through the `grasp_planning/plan_grasps` action, with in-process World scene synchronization and static root/base TF broadcasting.
-* [`moveit_planning_interfaces/`](./moveit_planning_interfaces/): ROS 2 action and message definitions for grasp planning (e.g. `PlanGrasps.action`, `GraspCandidate.msg`, and `RankedGrasp.msg`).
+* [`moveit_planning_service/`](./moveit_planning_service/): Consolidated ROS 2 planning service exposing geometric motion planning through the `motion_planning/plan_motion` action and grasp planning through the `grasp_planning/plan_grasps` action, with in-process World scene synchronization and static root/base TF broadcasting.
+* [`moveit_planning_interfaces/`](./moveit_planning_interfaces/): ROS 2 action and message definitions for motion and grasp planning (`PlanMotion.action`, `CollisionExclusionPair.msg`, `PlanGrasps.action`, `GraspCandidate.msg`, and `RankedGrasp.msg`).
 * [`moveit_plan_motion_skill/`](./moveit_plan_motion_skill/): C++ client skill executing motion planning requests against the planning service.
 * [`moveit_plan_grasp_skill/`](./moveit_plan_grasp_skill/): C++ client skill executing grasp planning requests against the planning service.
 * [`robot_hardware_descriptions/`](./robot_hardware_descriptions/): First-party hardware descriptions (URDF/Xacro macros and Robotiq Hand-E / Orbbec Gemini 335Le meshes) for the `omts` (UR5e) and `lab_bb_01` (UR3e) workcells.
@@ -25,10 +25,15 @@ Intrinsic Core is the primary supported deployment environment, supporting the `
 
 ## Deployment & RViz Visualization on Intrinsic Core
 
-When deployed with [Intrinsic Open Machine Tending Solution (`intrinsic-omts`)](https://github.com/intrinsic-ai/intrinsic-omts) (`//:omts_solution`), both prebuilt release bundles (`moveit_planning_service.bundle.tar` and `moveit_plan_grasp_skill.bundle.tar`) are downloaded and started automatically in the cluster (`rs-moveit-planning-service-0` in `app-resources`):
+When deployed with [Intrinsic Open Machine Tending Solution (`intrinsic-omts`)](https://github.com/intrinsic-ai/intrinsic-omts) (`//:omts_solution`), prebuilt `v0.1.0` release bundles (`moveit_planning_service.bundle.tar` and `moveit_plan_grasp_skill.bundle.tar`) are downloaded and started automatically in the cluster (`rs-moveit-planning-service-0` in `app-resources`):
 
 * `--//:setup=omts` (default): runs `moveit_planning_service` with `robot_config: "omts"` (UR5e).
 * `--//:setup=lab_bb_01` (`--config=lab_bb_01`): runs `moveit_planning_service` with `robot_config: "lab_bb_01"` (UR3e).
+
+> [!IMPORTANT]
+> To use MoveIt motion planning (`--motion_planner=moveit`) before the next
+> release, build and sideload `moveit_planning_service.bundle.tar` and
+> `moveit_plan_motion_skill.bundle.tar` via `Makefile` and `inctl asset install`.
 
 Verify that the service pod is running with:
 
@@ -114,15 +119,17 @@ To build release `.bundle.tar` artifacts into `./images/`:
 
 ```bash
 cd ~/ws_intrinsic_moveit/src/intrinsic-moveit
-cp .env.template .env  # set SDK_VERSION and ROS_DISTRO=lyrical
-make moveit_planning_service.bundle.tar moveit_plan_grasp_skill.bundle.tar
+cp .env.template .env  # set SDK_VERSION, ROS_DISTRO=lyrical, and placeholder INTRINSIC_ORGANIZATION/INTRINSIC_CLUSTER
+make moveit_planning_service.bundle.tar \
+  moveit_plan_motion_skill.bundle.tar \
+  moveit_plan_grasp_skill.bundle.tar
 ```
 
 ### 3. Running `moveit_planning_service` from Source
 
 #### Option A: Connected to Intrinsic Core via Zenoh
 
-If `//:omts_solution` is already running an in-cluster `moveit_planning_service` instance, delete that service instance first so two planning nodes do not compete on `/grasp_planning/plan_grasps` (`flowstate_ros_bridge` in `//:omts_solution` stays running and already streams `/tf` and `/joint_states` with its default configuration):
+If `//:omts_solution` is already running an in-cluster `moveit_planning_service` instance, delete that service instance first so two planning nodes do not compete on `/grasp_planning/plan_grasps` or `/motion_planning/plan_motion` (`flowstate_ros_bridge` in `//:omts_solution` stays running and already streams `/tf` and `/joint_states` with its default configuration):
 
 ```bash
 inctl service delete --address=localhost:17080 moveit_planning_service
@@ -165,84 +172,23 @@ ros2 launch moveit_planning_service service.launch.py \
 
 For all planning service launch arguments, refer to [`moveit_planning_service/README.md`](./moveit_planning_service/README.md).
 
-### 4. Testing Integration with ROS 2 Service Calls
+### 4. Testing Integration with ROS 2 Actions and Services
 
-Once the service is running, open a new terminal (after sourcing `install/setup.bash`) to test service endpoints:
+Once the service is running, open a new terminal (after sourcing `install/setup.bash`) to test the `/apply_planning_scene` service, `/grasp_planning/plan_grasps` action, and `/motion_planning/plan_motion` action. See [`moveit_planning_service/README.md`](./moveit_planning_service/README.md#testing-ros-2-planning-endpoints) for complete scene setup and grasp planning examples.
 
 ![](../media/moveit-mock-hardware.gif)
 
-#### Step 1: Add a Collision Object to the Planning Scene
-
-Directly add a test collision box into the MoveIt planning scene:
+Send a motion planning goal to verify `/motion_planning/plan_motion` (returns a `trajectory_msgs/JointTrajectory` in canonical ICON joint order with timing and dynamics fields left empty):
 
 ```bash
-ros2 service call /apply_planning_scene moveit_msgs/srv/ApplyPlanningScene "{
-  scene: {
-    is_diff: true,
-    world: {
-      collision_objects: [{
-        header: {frame_id: 'world'},
-        pose: {
-          position: {x: 0.0, y: 0.0, z: 0.0},
-          orientation: {x: 0.0, y: 0.0, z: 0.0, w: 1.0}
-        },
-        id: 'target_box',
-        operation: 0,
-        primitives: [{
-          type: 1,
-          dimensions: [0.03, 0.03, 0.03]
-        }],
-        primitive_poses: [{
-          position: {x: 0.3, y: 0.0, z: 0.2},
-          orientation: {x: 0.0, y: 0.0, z: 0.0, w: 1.0}
-        }]
-      }]
-    }
-  }
-}"
-```
-
-#### Step 2: Test Grasp Planning Action (`/grasp_planning/plan_grasps`)
-
-Send a grasp planning request for the registered `target_box`:
-
-```bash
-ros2 action send_goal /grasp_planning/plan_grasps \
-  moveit_planning_interfaces/action/PlanGrasps \
+ros2 action send_goal /motion_planning/plan_motion \
+  moveit_planning_interfaces/action/PlanMotion \
   "{group_name: 'ur_manipulator',
-    end_effector_group: 'hand',
-    tool_frame: 'hande_tcp',
-    planning_timeout_sec: 5.0,
-    gripper_motion_duration_sec: 0.5,
-    retract_dist_m: 0.1,
-    surfaces: [0, 1, 2, 3, 4, 5],
-    num_rotations: 4,
-    max_num_grasps: 10,
-    candidates: [{
-      target: {id: 'target_box'},
-      obj_dims_in_meters: {x: 0.05, y: 0.05, z: 0.05},
-      obj_t_obj_center: {orientation: {w: 1.0}}
-    }]}" \
+    target_type: 0,
+    goal_joint_positions: [0.0, -1.5708, -1.5708, -1.5708, 1.5708, 0.0],
+    motion_type: 0,
+    timeout_sec: 5.0}" \
   --feedback
-```
-
-Expected Response:
-
-* `ranked_grasps`: Array of `moveit_planning_interfaces/RankedGrasp` candidates sorted by `grasp_quality`, each containing `candidate_index`, `target_id`, `grasp` (`moveit_msgs/Grasp`), `pre_grasp_pose` (`geometry_msgs/PoseStamped`), `grasp_ik_solution`, and `pregrasp_ik_solution`.
-* `error_code.val`: `1` (`SUCCESS`).
-
-#### Step 3: Test Motion Planning Service (`/motion_planning/get_motion_plan`)
-
-Send a motion planning request to verify the motion planning pipeline:
-
-```bash
-ros2 service call /motion_planning/get_motion_plan moveit_msgs/srv/GetMotionPlan "{
-  motion_plan_request: {
-    group_name: 'ur_manipulator',
-    num_planning_attempts: 1,
-    allowed_planning_time: 5.0
-  }
-}"
 ```
 
 ### 5. Code Style & Linting
@@ -272,7 +218,7 @@ Always verify startup logs in the terminal (for local runs) or via the **Text Lo
 [INFO] [moveit_planning_node]: Publishing static transform: [ur_module/base_link -> base_link]
 [INFO] [moveit_planning_node]: MoveIt Planning Service started.
 [INFO] [moveit_planning_node]: Ready to receive requests at:
-[INFO] [moveit_planning_node]:  - motion_planning/get_motion_plan
+[INFO] [moveit_planning_node]:  - motion_planning/plan_motion (action)
 [INFO] [moveit_planning_node]:  - grasp_planning/plan_grasps (action)
 [INFO] [moveit_planning_node]:  - ~/sync_collision_objects
 ```
@@ -319,16 +265,14 @@ sudo ln -s /usr/lib/x86_64-linux-gnu/libxml2.so.16 /usr/lib/x86_64-linux-gnu/lib
 
 1. **Unified Service Process**: `moveit_planning_service` hosts planning engines (`move_group`, `moveit_planning_node`), in-process World synchronization (`MoveitSceneSynchronizer`), and health reporting (`status_monitor`), eliminating multi-process IPC and startup race conditions. When deployed in a cluster, `service.launch.py` reads `MoveItPlanningServiceConfig.robot_config` (`"omts"` or `"lab_bb_01"`, defaulting to `"omts"`) from `/etc/intrinsic/runtime_config.pb` to select the workcell URDF and MoveIt configuration.
 2. **In-Process Scene Synchronization & Upstream Bridge**: `PublishStaticTransforms` broadcasts static root/base transforms (`world -> root`, `ur_module/base_link -> base_link`) and `MoveitSceneSynchronizer` converts World glTF meshes and primitives into MoveIt collision objects, while upstream `flowstate_ros_bridge` streams `/joint_states` and `/tf` transforms.
-3. **Planning Endpoints**: `moveit_planning_node` exposes the `motion_planning/get_motion_plan` ROS 2 service and the `grasp_planning/plan_grasps` ROS 2 action, leveraging MoveIt and MoveIt Task Constructor (`MTC`).
-4. **Skill Execution**: Sideloaded C++ skills (`moveit_plan_motion_skill` and `moveit_plan_grasp_skill`) run as independent ROS 2 client nodes when triggered by Intrinsic Core, communicating with the planning service over Zenoh/ROS 2 and returning structured protobuf results.
+3. **Planning Endpoints**: `moveit_planning_node` exposes the `motion_planning/plan_motion` and `grasp_planning/plan_grasps` ROS 2 actions on a shared `RobotModelLoader`. `MotionPlanningPipeline` serves motion goals on a bounded worker pool, builds isolated per-request `PlanningScene::diff()` snapshots directly from `ObjectWorld` `world_id` (preview-safe), enforces live `ObjectWorld` `joint_application_limits`, runs dense collision validation on Pilz paths, and cancels requests via per-context `PlanningContextPtr::terminate()` without aborting concurrent MTC grasp stages.
+4. **Skill Execution**: Sideloaded C++ skills (`moveit_plan_motion_skill` and `moveit_plan_grasp_skill`) communicate with the planning service over Zenoh/ROS 2 and return structured protobuf results. `moveit_plan_motion_skill` is stateless, resolves `tool_frame_offset` from `ObjectWorld`, and outputs a pure geometric `intrinsic_proto.motion_planning.v1.Path` in canonical ICON joint order for downstream time parameterization and execution.
 
 ---
 
 ## Next Steps
 
-* **Motion planning**: `moveit_plan_motion_skill`, and motion planning capabilities on `moveit_planning_service`.
 * **Single source of truth for hardware descriptions**: use upstream URDFs and meshes instead of maintaining them locally in `robot_hardware_descriptions` and `third_party/robot_meshes_vendor`.
-* **Skills to use actions**: interaction between skills and services should be done via ROS actions, instead of services.
 * **Pixi workspace migration**: better dependency control and faster build times.
 * **Abstract hardware definitions**: to better support different hardware configurations.
 
