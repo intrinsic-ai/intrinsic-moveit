@@ -17,8 +17,9 @@
 
 #include <Eigen/Geometry>
 #include <atomic>
-#include <chrono>
+#include <cstdint>
 #include <functional>
+#include <geometry_msgs/msg/pose.hpp>
 #include <memory>
 #include <moveit/planning_interface/planning_interface.hpp>
 #include <moveit/planning_interface/planning_request_adapter.hpp>
@@ -26,6 +27,7 @@
 #include <moveit/planning_scene/planning_scene.hpp>
 #include <moveit/robot_model/robot_model.hpp>
 #include <moveit/robot_model_loader/robot_model_loader.hpp>
+#include <moveit/robot_state/robot_state.hpp>
 #include <moveit/robot_trajectory/robot_trajectory.hpp>
 #include <moveit_msgs/msg/display_trajectory.hpp>
 #include <moveit_msgs/srv/get_planning_scene.hpp>
@@ -40,7 +42,6 @@
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
-#include "intrinsic/world/objects/object_world_client.h"
 #include "intrinsic/world/proto/object_world_service.grpc.pb.h"
 #include "moveit_planning_service/moveit_scene_synchronizer.hpp"
 
@@ -261,6 +262,18 @@ class MotionPlanningPipeline {
         response_adapters;
   };
 
+  struct PreparedPlanContext {
+    moveit::core::RobotModelConstPtr robot_model;
+    planning_scene::PlanningScenePtr scene;
+    const moveit::core::JointModelGroup* arm_jmg = nullptr;
+    const moveit::core::LinkModel* tool_link = nullptr;
+    Eigen::Isometry3d link_offset = Eigen::Isometry3d::Identity();
+    Eigen::Isometry3d base_link_t_moving_target = Eigen::Isometry3d::Identity();
+    bool has_cartesian_target = false;
+    WorldJointPositionLimits world_joint_limits;
+    planning_interface::MotionPlanRequest req;
+  };
+
   absl::StatusOr<SceneBuildResult> BuildSceneForRequest(
       const PlanMotionAction::Goal& goal,
       const planning_scene::PlanningSceneConstPtr& base_scene);
@@ -300,18 +313,6 @@ class MotionPlanningPipeline {
       const Eigen::Isometry3d& base_link_t_target,
       const Eigen::Isometry3d& link_offset, double step_m,
       const std::atomic<bool>& cancel_requested, int32_t& out_moveit_code);
-
-  struct PreparedPlanContext {
-    moveit::core::RobotModelConstPtr robot_model;
-    planning_scene::PlanningScenePtr scene;
-    const moveit::core::JointModelGroup* arm_jmg = nullptr;
-    const moveit::core::LinkModel* tool_link = nullptr;
-    Eigen::Isometry3d link_offset = Eigen::Isometry3d::Identity();
-    Eigen::Isometry3d base_link_t_moving_target = Eigen::Isometry3d::Identity();
-    bool has_cartesian_target = false;
-    WorldJointPositionLimits world_joint_limits;
-    planning_interface::MotionPlanRequest req;
-  };
 
   static std::string FormatCollidingPairs(
       const planning_scene::PlanningScene& scene,

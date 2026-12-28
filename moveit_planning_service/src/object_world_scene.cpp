@@ -18,6 +18,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <future>
+#include <geometry_msgs/msg/pose.hpp>
 #include <limits>
 #include <memory>
 #include <moveit/collision_detection/allvalid/collision_detector_allocator_allvalid.hpp>
@@ -41,8 +45,10 @@
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_split.h"
+#include "absl/strings/string_view.h"
 #include "absl/strings/strip.h"
 #include "grpcpp/client_context.h"
+#include "grpcpp/support/status.h"
 #include "intrinsic/math/pose3.h"
 #include "intrinsic/math/proto_conversion.h"
 #include "intrinsic/world/objects/kinematic_object.h"
@@ -60,7 +66,7 @@ using ::moveit_msgs::msg::JointConstraint;
 
 namespace {
 
-constexpr auto kObjectWorldRpcTimeout = std::chrono::seconds(10);
+constexpr std::chrono::seconds kObjectWorldRpcTimeout(10);
 constexpr double kDefaultDenseValidationStepRad = 0.02;
 
 absl::Status ValidateTrajectorySegment(
@@ -180,12 +186,13 @@ absl::StatusOr<Eigen::Isometry3d> ParseGeometricTransform(
   if (!tf_proto.has_matrix4d()) {
     return Eigen::Isometry3d::Identity();
   }
-  auto mat_or = intrinsic_proto::FromProto(tf_proto.matrix4d());
-  if (!mat_or.ok() || mat_or->rows() != 4 || mat_or->cols() != 4) {
+  const absl::StatusOr<intrinsic::eigenmath::MatrixXd> mat =
+      intrinsic_proto::FromProto(tf_proto.matrix4d());
+  if (!mat.ok() || mat->rows() != 4 || mat->cols() != 4) {
     return absl::InvalidArgumentError(
         "GeometricTransform matrix4d is invalid or not 4x4.");
   }
-  const Eigen::Matrix4d mat4 = *mat_or;
+  const Eigen::Matrix4d mat4 = *mat;
   Eigen::Isometry3d raw_iso(mat4);
   Eigen::Quaterniond q(raw_iso.linear());
   if (q.squaredNorm() > 1e-12) {
@@ -225,9 +232,7 @@ absl::Status AppendInlinePrimitiveShapes(
     const Eigen::Isometry3d& shape_pose,
     std::vector<shapes::ShapeConstPtr>& shapes,
     EigenSTL::vector_Isometry3d& shape_poses) {
-  if (!geometry.has_inline_geometry_data() ||
-      !geometry.inline_geometry_data().has_exact_geometry() ||
-      !geometry.inline_geometry_data().exact_geometry().has_primitive_set()) {
+  if (!geometry.inline_geometry_data().exact_geometry().has_primitive_set()) {
     return absl::InvalidArgumentError(
         "Inline collision geometry lacks exact_geometry.primitive_set.");
   }
@@ -240,17 +245,19 @@ absl::Status AppendInlinePrimitiveShapes(
     }
     Eigen::Isometry3d prim_rel_pose = Eigen::Isometry3d::Identity();
     if (transformed_primitive.has_ref_t_shape()) {
-      auto tf_or = ParseGeometricTransform(transformed_primitive.ref_t_shape());
-      if (!tf_or.ok()) {
-        return tf_or.status();
+      const absl::StatusOr<Eigen::Isometry3d> tf =
+          ParseGeometricTransform(transformed_primitive.ref_t_shape());
+      if (!tf.ok()) {
+        return tf.status();
       }
-      prim_rel_pose = *tf_or;
+      prim_rel_pose = *tf;
     }
-    auto built_or = BuildInlinePrimitiveShape(transformed_primitive.shape());
-    if (!built_or.ok()) {
-      return built_or.status();
+    absl::StatusOr<shapes::ShapeConstPtr> built =
+        BuildInlinePrimitiveShape(transformed_primitive.shape());
+    if (!built.ok()) {
+      return built.status();
     }
-    shapes.push_back(std::move(*built_or));
+    shapes.push_back(std::move(*built));
     shape_poses.push_back(shape_pose * prim_rel_pose);
   }
   return absl::OkStatus();
@@ -355,11 +362,12 @@ absl::Status BuildEntityCollisionShapes(
     EigenSTL::vector_Isometry3d& shape_poses) {
   for (const auto& [inner_name, transformed_geom] :
        geom_set.named_geometries()) {
-    auto rel_pose_or = ParseGeometricTransform(transformed_geom.ref_t_shape());
-    if (!rel_pose_or.ok()) {
+    const absl::StatusOr<Eigen::Isometry3d> rel_pose =
+        ParseGeometricTransform(transformed_geom.ref_t_shape());
+    if (!rel_pose.ok()) {
       return absl::InvalidArgumentError(
           absl::StrCat("Invalid ref_t_shape transform for collision entity '",
-                       object_id, "': ", rel_pose_or.status().message()));
+                       object_id, "': ", rel_pose.status().message()));
     }
     const auto& geom = transformed_geom.geometry();
     if (geom.has_geo_ref()) {
@@ -368,18 +376,20 @@ absl::Status BuildEntityCollisionShapes(
             "MoveitSceneSynchronizer unavailable to fetch collision mesh for '",
             object_id, "'."));
       }
-      auto shape_or = scene_synchronizer->getOrFetchCollisionShape(
-          geom.geo_ref().exact_geometry_ref(), geom.geo_ref().renderable_ref());
-      if (!shape_or.ok()) {
+      absl::StatusOr<shapes::ShapeConstPtr> shape =
+          scene_synchronizer->getOrFetchCollisionShape(
+              geom.geo_ref().exact_geometry_ref(),
+              geom.geo_ref().renderable_ref());
+      if (!shape.ok()) {
         return absl::InternalError(
             absl::StrCat("Failed to fetch collision mesh for '", object_id,
-                         "': ", shape_or.status().message()));
+                         "': ", shape.status().message()));
       }
-      shapes.push_back(std::move(*shape_or));
-      shape_poses.push_back(*rel_pose_or);
+      shapes.push_back(std::move(*shape));
+      shape_poses.push_back(*rel_pose);
     } else {
       const absl::Status prim_status =
-          AppendInlinePrimitiveShapes(geom, *rel_pose_or, shapes, shape_poses);
+          AppendInlinePrimitiveShapes(geom, *rel_pose, shapes, shape_poses);
       if (!prim_status.ok()) {
         return absl::InternalError(
             absl::StrCat("Failed to build inline collision primitive for '",
@@ -394,7 +404,7 @@ struct ObjectWorldPopulationContext {
   MotionPlanningPipeline::ObjectWorldStub* stub = nullptr;
   std::string world_id;
   std::string root_id;
-  absl::StatusOr<intrinsic::world::Frame> flange_or =
+  absl::StatusOr<intrinsic::world::Frame> flange =
       absl::NotFoundError("uninitialized");
   std::vector<std::string> hand_touch_links;
   std::shared_ptr<MoveitSceneSynchronizer> scene_synchronizer;
@@ -440,36 +450,36 @@ absl::Status InsertEntityIntoScene(
   entity_filter.IncludeEntityId(intrinsic::ObjectWorldResourceId(entity.id()));
 
   if (attached_to_robot) {
-    if (!ctx.flange_or.ok()) {
+    if (!ctx.flange.ok()) {
       return absl::FailedPreconditionError(
           absl::StrCat("Cannot attach carried object '", object_id,
                        "': robot flange frame unavailable: ",
-                       ctx.flange_or.status().message()));
+                       ctx.flange.status().message()));
     }
-    const auto flange_t_entity_or =
-        CallGetTransform(*ctx.stub, ctx.world_id, ctx.flange_or->Id().value(),
+    const absl::StatusOr<intrinsic::Pose3d> flange_t_entity =
+        CallGetTransform(*ctx.stub, ctx.world_id, ctx.flange->Id().value(),
                          obj_proto.id(), entity_filter);
-    if (!flange_t_entity_or.ok()) {
-      return absl::InternalError(absl::StrCat(
-          "Failed to query flange transform for attached object '", object_id,
-          "': ", flange_t_entity_or.status().message()));
+    if (!flange_t_entity.ok()) {
+      return absl::InternalError(
+          absl::StrCat("Failed to query flange transform for attached object '",
+                       object_id, "': ", flange_t_entity.status().message()));
     }
     ctx.scene->getCurrentStateNonConst().attachBody(
-        object_id, Pose3dToIsometry(*flange_t_entity_or), shapes, shape_poses,
+        object_id, Pose3dToIsometry(*flange_t_entity), shapes, shape_poses,
         ctx.hand_touch_links, "flange");
     attached_any = true;
     return absl::OkStatus();
   }
 
-  const auto root_t_entity_or = CallGetTransform(
+  const absl::StatusOr<intrinsic::Pose3d> root_t_entity = CallGetTransform(
       *ctx.stub, ctx.world_id, ctx.root_id, obj_proto.id(), entity_filter);
-  if (!root_t_entity_or.ok()) {
+  if (!root_t_entity.ok()) {
     return absl::InternalError(
         absl::StrCat("Failed to query root transform for obstacle '", object_id,
-                     "': ", root_t_entity_or.status().message()));
+                     "': ", root_t_entity.status().message()));
   }
   const Eigen::Isometry3d base_link_t_entity =
-      ctx.base_link_t_root * Pose3dToIsometry(*root_t_entity_or);
+      ctx.base_link_t_root * Pose3dToIsometry(*root_t_entity);
   ctx.scene->getWorldNonConst()->addToObject(object_id, base_link_t_entity,
                                              shapes, shape_poses);
   return absl::OkStatus();
@@ -780,7 +790,7 @@ std::string MotionPlanningPipeline::FormatCollidingPairs(
   std::string out;
   constexpr std::size_t kMaxPairs = 8;
   std::size_t shown = 0;
-  for (const auto& [pair, _] : contacts) {
+  for (const auto& [pair, unused_contacts] : contacts) {
     if (shown > 0) {
       absl::StrAppend(&out, ", ");
     }
@@ -905,7 +915,7 @@ MotionPlanningPipeline::BuildSceneForRequest(
   SceneBuildResult out;
   // Share immutable padded and unpadded robot FCL BVHs from base_scene.
   out.scene = base_scene->diff();
-  const auto robot_model = base_scene->getRobotModel();
+  const RobotModelConstPtr robot_model = base_scene->getRobotModel();
   const absl::Status status =
       config_.use_mock_hardware
           ? PopulateSceneFromMoveGroup(goal, robot_model, out)
@@ -932,50 +942,50 @@ absl::Status MotionPlanningPipeline::PopulateSceneFromObjectWorld(
 
   intrinsic_proto::world::ObjectReference root_ref;
   root_ref.set_id(intrinsic::RootObjectId().value());
-  const auto root_proto_or =
+  const absl::StatusOr<intrinsic_proto::world::Object> root_proto =
       CallGetObject(*object_world_stub_, world_id, root_ref);
-  if (!root_proto_or.ok()) {
-    return root_proto_or.status();
+  if (!root_proto.ok()) {
+    return root_proto.status();
   }
 
   intrinsic_proto::world::ObjectReference robot_ref;
   robot_ref.mutable_by_name()->set_object_name(robot_name);
-  const auto robot_proto_or =
+  const absl::StatusOr<intrinsic_proto::world::Object> robot_proto =
       CallGetObject(*object_world_stub_, world_id, robot_ref);
-  if (!robot_proto_or.ok()) {
-    return robot_proto_or.status();
+  if (!robot_proto.ok()) {
+    return robot_proto.status();
   }
-  const auto robot_ko_or =
-      intrinsic::world::KinematicObject::Create(*robot_proto_or);
-  if (!robot_ko_or.ok()) {
-    return robot_ko_or.status();
+  const absl::StatusOr<KinematicObject> robot_ko =
+      KinematicObject::Create(*robot_proto);
+  if (!robot_ko.ok()) {
+    return robot_ko.status();
   }
 
   // 1. Compute base_link_T_root without relying on /tf (Preview-safe).
-  const auto root_t_robot_or =
-      CallGetTransform(*object_world_stub_, world_id, root_proto_or->id(),
-                       robot_ko_or->Id().value(),
-                       intrinsic::world::ObjectEntityFilter::BaseEntity());
-  if (!root_t_robot_or.ok()) {
-    return root_t_robot_or.status();
+  const absl::StatusOr<intrinsic::Pose3d> root_t_robot = CallGetTransform(
+      *object_world_stub_, world_id, root_proto->id(), robot_ko->Id().value(),
+      intrinsic::world::ObjectEntityFilter::BaseEntity());
+  if (!root_t_robot.ok()) {
+    return root_t_robot.status();
   }
-  out.base_link_t_root = ComputeBaseLinkTRoot(
-      Pose3dToIsometry(*root_t_robot_or), config_.publish_robot_base_tf);
+  out.base_link_t_root = ComputeBaseLinkTRoot(Pose3dToIsometry(*root_t_robot),
+                                              config_.publish_robot_base_tf);
   out.scene->getTransformsNonConst().setTransform(out.base_link_t_root,
                                                   "world");
   out.scene->getTransformsNonConst().setTransform(out.base_link_t_root, "root");
 
   // 2. Capture start joint positions, application limits, and apply start
   // state before attaching objects.
-  const intrinsic::eigenmath::VectorXd world_q = robot_ko_or->JointPositions();
+  const intrinsic::eigenmath::VectorXd world_q = robot_ko->JointPositions();
   std::vector<double> world_start_joints(world_q.data(),
                                          world_q.data() + world_q.size());
-  auto limits_or = ExtractWorldApplicationLimits(
-      *robot_ko_or, config_.canonical_joint_names.size());
-  if (!limits_or.ok()) {
-    return limits_or.status();
+  absl::StatusOr<WorldJointPositionLimits> limits =
+      ExtractWorldApplicationLimits(*robot_ko,
+                                    config_.canonical_joint_names.size());
+  if (!limits.ok()) {
+    return limits.status();
   }
-  out.world_joint_limits = std::move(*limits_or);
+  out.world_joint_limits = std::move(*limits);
   const auto& start_vec = goal.start_joint_positions.empty()
                               ? world_start_joints
                               : goal.start_joint_positions;
@@ -986,16 +996,17 @@ absl::Status MotionPlanningPipeline::PopulateSceneFromObjectWorld(
   }
 
   // 3. Fetch all world objects and insert cached ShapeConstPtrs directly.
-  const auto objects_or = CallListObjects(*object_world_stub_, world_id);
-  if (!objects_or.ok()) {
-    return objects_or.status();
+  const absl::StatusOr<intrinsic_proto::world::ListObjectsResponse> objects =
+      CallListObjects(*object_world_stub_, world_id);
+  if (!objects.ok()) {
+    return objects.status();
   }
 
   ObjectWorldPopulationContext ctx;
   ctx.stub = object_world_stub_.get();
   ctx.world_id = world_id;
-  ctx.root_id = root_proto_or->id();
-  ctx.flange_or = robot_ko_or->GetSingleIsoFlangeFrame();
+  ctx.root_id = root_proto->id();
+  ctx.flange = robot_ko->GetSingleIsoFlangeFrame();
   if (robot_model->hasJointModelGroup(config_.default_eef_group_name)) {
     if (const auto* eef_jmg =
             robot_model->getJointModelGroup(config_.default_eef_group_name)) {
@@ -1008,9 +1019,9 @@ absl::Status MotionPlanningPipeline::PopulateSceneFromObjectWorld(
   ctx.scene = out.scene.get();
   ctx.id_to_scene_names = &out.id_to_scene_names;
 
-  return PopulateWorldObjectsIntoScene(
-      ctx, *objects_or, robot_ko_or->Id().value(), config_.strip_tf_prefixes,
-      config_.excluded_collision_namespaces);
+  return PopulateWorldObjectsIntoScene(ctx, *objects, robot_ko->Id().value(),
+                                       config_.strip_tf_prefixes,
+                                       config_.excluded_collision_namespaces);
 }
 
 absl::Status MotionPlanningPipeline::PopulateSceneFromMoveGroup(
@@ -1021,7 +1032,7 @@ absl::Status MotionPlanningPipeline::PopulateSceneFromMoveGroup(
     return absl::FailedPreconditionError(
         "GetPlanningScene client unavailable in mock hardware mode.");
   }
-  const auto timeout = std::chrono::milliseconds(
+  const std::chrono::milliseconds timeout(
       static_cast<int64_t>(config_.ros_service_call_timeout_sec * 1000.0));
   if (!planning_scene_client_->wait_for_service(timeout)) {
     return absl::UnavailableError("/get_planning_scene service unavailable.");

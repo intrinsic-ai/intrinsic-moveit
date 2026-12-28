@@ -19,10 +19,13 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <map>
-#include <moveit/collision_detection/collision_common.hpp>
 #include <moveit/kinematic_constraints/utils.hpp>
+#include <moveit/kinematics_base/kinematics_base.hpp>
 #include <moveit/planning_interface/planning_request.hpp>
 #include <moveit/planning_interface/planning_response.hpp>
 #include <moveit/robot_state/cartesian_interpolator.hpp>
@@ -620,7 +623,7 @@ planning_scene::PlanningSceneConstPtr MotionPlanningPipeline::GetBaseScene() {
 }
 
 moveit::core::RobotModelConstPtr MotionPlanningPipeline::GetRobotModel() {
-  const auto base_scene = GetBaseScene();
+  const planning_scene::PlanningSceneConstPtr base_scene = GetBaseScene();
   return base_scene ? base_scene->getRobotModel() : nullptr;
 }
 
@@ -638,12 +641,13 @@ absl::Status MotionPlanningPipeline::ExtractCanonicalGeometricWaypoints(
     return absl::InternalError("Planned trajectory contains zero waypoints.");
   }
 
-  auto indices_or = ResolveCanonicalVariableIndices(trajectory.getRobotModel(),
-                                                    canonical_joint_names);
-  if (!indices_or.ok()) {
-    return indices_or.status();
+  const absl::StatusOr<std::vector<int>> indices =
+      ResolveCanonicalVariableIndices(trajectory.getRobotModel(),
+                                      canonical_joint_names);
+  if (!indices.ok()) {
+    return indices.status();
   }
-  const std::vector<int>& var_indices = *indices_or;
+  const std::vector<int>& var_indices = *indices;
   const std::size_t dof = var_indices.size();
 
   out_trajectory.joint_names = canonical_joint_names;
@@ -671,19 +675,20 @@ absl::Status MotionPlanningPipeline::ExtractCanonicalGeometricWaypoints(
 }
 
 absl::Status MotionPlanningPipeline::InitializePipelines() {
-  const auto robot_model = GetRobotModel();
+  const RobotModelConstPtr robot_model = GetRobotModel();
   if (!robot_model) {
     return absl::FailedPreconditionError(
         "RobotModel unavailable for eager pipeline initialization.");
   }
-  auto ompl_or = GetOrCreatePipeline("motion_ompl", robot_model);
-  if (!ompl_or.ok()) {
-    return ompl_or.status();
+  const absl::StatusOr<std::shared_ptr<LoadedPipeline>> ompl =
+      GetOrCreatePipeline("motion_ompl", robot_model);
+  if (!ompl.ok()) {
+    return ompl.status();
   }
-  auto pilz_or =
+  const absl::StatusOr<std::shared_ptr<LoadedPipeline>> pilz =
       GetOrCreatePipeline("pilz_industrial_motion_planner", robot_model);
-  if (!pilz_or.ok()) {
-    return pilz_or.status();
+  if (!pilz.ok()) {
+    return pilz.status();
   }
   return absl::OkStatus();
 }
@@ -701,9 +706,10 @@ MotionPlanningPipeline::GetOrCreatePipeline(
         "ROS node is unavailable for loading planning plugins.");
   }
 
-  auto planner_plugins_or = ResolvePlannerPluginNames(node_, pipeline_name);
-  if (!planner_plugins_or.ok()) {
-    return planner_plugins_or.status();
+  const absl::StatusOr<std::vector<std::string>> planner_plugins =
+      ResolvePlannerPluginNames(node_, pipeline_name);
+  if (!planner_plugins.ok()) {
+    return planner_plugins.status();
   }
   const auto request_adapter_names =
       node_->get_parameter_or<std::vector<std::string>>(
@@ -712,13 +718,14 @@ MotionPlanningPipeline::GetOrCreatePipeline(
 
   try {
     EnsurePluginLoadersInitializedLocked();
-    auto loaded_or = LoadPipelineLocked(
-        pipeline_name, robot_model, *planner_plugins_or, request_adapter_names);
-    if (!loaded_or.ok()) {
-      return loaded_or.status();
+    const absl::StatusOr<std::shared_ptr<LoadedPipeline>> loaded =
+        LoadPipelineLocked(pipeline_name, robot_model, *planner_plugins,
+                           request_adapter_names);
+    if (!loaded.ok()) {
+      return loaded.status();
     }
-    pipelines_.emplace(pipeline_name, *loaded_or);
-    return *loaded_or;
+    pipelines_.emplace(pipeline_name, *loaded);
+    return *loaded;
   } catch (const std::exception& e) {
     return absl::InternalError(
         absl::StrCat("Failed to load plugins for pipeline '", pipeline_name,
@@ -836,7 +843,7 @@ MotionPlanningPipeline::PlanWithPipeline(
     return req_status;
   }
 
-  const auto selected_planner =
+  const planning_interface::PlannerManagerPtr selected_planner =
       SelectPlannerManager(pipeline->planners, adapted_req);
   if (!selected_planner) {
     out_moveit_code = MoveItErrorCodes::INVALID_GOAL_CONSTRAINTS;
@@ -845,15 +852,16 @@ MotionPlanningPipeline::PlanWithPipeline(
                      "' has no planner plugin able to service request."));
   }
 
-  auto context_or = CreatePlanningContext(pipeline->name, selected_planner,
-                                          scene, adapted_req, out_moveit_code);
-  if (!context_or.ok()) {
-    return context_or.status();
+  const absl::StatusOr<planning_interface::PlanningContextPtr> context =
+      CreatePlanningContext(pipeline->name, selected_planner, scene,
+                            adapted_req, out_moveit_code);
+  if (!context.ok()) {
+    return context.status();
   }
 
   planning_interface::MotionPlanResponse res;
   const absl::Status solve_status =
-      SolvePlanningContext(*context_or, cancel_requested, res, out_moveit_code);
+      SolvePlanningContext(*context, cancel_requested, res, out_moveit_code);
   if (!solve_status.ok()) {
     return solve_status;
   }
@@ -1022,8 +1030,9 @@ MotionPlanningPipeline::PreparePlanContext(
   if (feedback_cb) {
     feedback_cb("loading_model");
   }
-  const auto base_scene = GetBaseScene();
-  const auto robot_model = base_scene ? base_scene->getRobotModel() : nullptr;
+  const planning_scene::PlanningSceneConstPtr base_scene = GetBaseScene();
+  const RobotModelConstPtr robot_model =
+      base_scene ? base_scene->getRobotModel() : nullptr;
   if (!base_scene || !robot_model) {
     out_moveit_code = MoveItErrorCodes::FAILURE;
     return absl::FailedPreconditionError("RobotModel could not be loaded.");
@@ -1031,9 +1040,10 @@ MotionPlanningPipeline::PreparePlanContext(
 
   const std::string arm_group =
       goal.group_name.empty() ? config_.default_group_name : goal.group_name;
-  const auto* arm_jmg = robot_model->hasJointModelGroup(arm_group)
-                            ? robot_model->getJointModelGroup(arm_group)
-                            : nullptr;
+  const JointModelGroup* arm_jmg =
+      robot_model->hasJointModelGroup(arm_group)
+          ? robot_model->getJointModelGroup(arm_group)
+          : nullptr;
   if (!arm_jmg) {
     out_moveit_code = MoveItErrorCodes::INVALID_GROUP_NAME;
     return absl::InvalidArgumentError(
@@ -1047,23 +1057,24 @@ MotionPlanningPipeline::PreparePlanContext(
   if (feedback_cb) {
     feedback_cb("building_scene");
   }
-  auto scene_or = BuildSceneForRequest(goal, base_scene);
-  if (!scene_or.ok()) {
+  absl::StatusOr<SceneBuildResult> scene_result =
+      BuildSceneForRequest(goal, base_scene);
+  if (!scene_result.ok()) {
     out_moveit_code = MoveItErrorCodes::FAILURE;
-    return scene_or.status();
+    return scene_result.status();
   }
-  ApplyCollisionExclusions(goal, robot_model, arm_group, *scene_or->scene,
-                           scene_or->id_to_scene_names);
+  ApplyCollisionExclusions(goal, robot_model, arm_group, *scene_result->scene,
+                           scene_result->id_to_scene_names);
   if (cancel_requested.load()) {
     out_moveit_code = MoveItErrorCodes::PREEMPTED;
     return absl::CancelledError("Goal canceled before planning.");
   }
   const auto format_pairs = [&](const moveit::core::RobotState& st) {
-    return FormatCollidingPairs(*scene_or->scene, st, arm_group);
+    return FormatCollidingPairs(*scene_result->scene, st, arm_group);
   };
   if (const PlanError start_err = ValidateAndClampStartState(
-          goal, *scene_or->scene, arm_jmg, arm_group,
-          config_.canonical_joint_names, scene_or->world_joint_limits,
+          goal, *scene_result->scene, arm_jmg, arm_group,
+          config_.canonical_joint_names, scene_result->world_joint_limits,
           format_pairs);
       !start_err.ok()) {
     out_moveit_code = start_err.code;
@@ -1072,11 +1083,11 @@ MotionPlanningPipeline::PreparePlanContext(
 
   PreparedPlanContext ctx;
   ctx.robot_model = robot_model;
-  ctx.scene = std::move(scene_or->scene);
+  ctx.scene = std::move(scene_result->scene);
   ctx.arm_jmg = arm_jmg;
-  ctx.world_joint_limits = std::move(scene_or->world_joint_limits);
+  ctx.world_joint_limits = std::move(scene_result->world_joint_limits);
   const absl::Status goal_status = PopulateContextToolAndGoal(
-      goal, arm_group, scene_or->base_link_t_root, ctx, out_moveit_code);
+      goal, arm_group, scene_result->base_link_t_root, ctx, out_moveit_code);
   if (!goal_status.ok()) {
     return goal_status;
   }
@@ -1087,26 +1098,26 @@ absl::StatusOr<robot_trajectory::RobotTrajectoryPtr>
 MotionPlanningPipeline::TryPlanWithPilzLin(
     const PlanMotionAction::Goal& goal, PreparedPlanContext& ctx,
     const std::atomic<bool>& cancel_requested, int32_t& out_moveit_code) {
-  auto pilz_or =
+  const absl::StatusOr<std::shared_ptr<LoadedPipeline>> pilz =
       GetOrCreatePipeline("pilz_industrial_motion_planner", ctx.robot_model);
-  if (!pilz_or.ok()) {
-    return pilz_or.status();
+  if (!pilz.ok()) {
+    return pilz.status();
   }
   ctx.req.pipeline_id = "pilz_industrial_motion_planner";
   ctx.req.planner_id = goal.planner_id.empty() ? "LIN" : goal.planner_id;
   ctx.req.max_velocity_scaling_factor = kPilzScalingFactor;
   ctx.req.max_acceleration_scaling_factor = kPilzScalingFactor;
-  auto traj_or = PlanWithPipeline(*pilz_or, ctx.scene, ctx.req,
-                                  cancel_requested, out_moveit_code);
-  if (!traj_or.ok()) {
-    return traj_or.status();
+  absl::StatusOr<robot_trajectory::RobotTrajectoryPtr> traj = PlanWithPipeline(
+      *pilz, ctx.scene, ctx.req, cancel_requested, out_moveit_code);
+  if (!traj.ok()) {
+    return traj.status();
   }
-  const absl::Status pilz_status = ValidatePilzTrajectory(
-      ctx, *(*traj_or), cancel_requested, out_moveit_code);
+  const absl::Status pilz_status =
+      ValidatePilzTrajectory(ctx, *(*traj), cancel_requested, out_moveit_code);
   if (!pilz_status.ok()) {
     return pilz_status;
   }
-  return std::move(*traj_or);
+  return std::move(*traj);
 }
 
 absl::StatusOr<robot_trajectory::RobotTrajectoryPtr>
@@ -1131,10 +1142,10 @@ MotionPlanningPipeline::ExecuteLinearMotionPlan(
       !IsIdentityOffset(ctx.link_offset) && rot_angle >= 1e-4;
 
   if (!use_direct_cartesian && goal.planning_pipeline != "cartesian") {
-    auto pilz_traj_or =
+    absl::StatusOr<robot_trajectory::RobotTrajectoryPtr> pilz_traj =
         TryPlanWithPilzLin(goal, ctx, cancel_requested, out_moveit_code);
-    if (pilz_traj_or.ok() || cancel_requested.load()) {
-      return pilz_traj_or;
+    if (pilz_traj.ok() || cancel_requested.load()) {
+      return pilz_traj;
     }
   }
   return PlanLinearCartesian(ctx.scene, ctx.arm_jmg, ctx.tool_link,
@@ -1178,10 +1189,11 @@ MotionPlanningPipeline::ExecuteFreeMotionPlan(
     const PlanMotionAction::Goal& goal, PreparedPlanContext& ctx,
     const std::atomic<bool>& cancel_requested, int32_t& out_moveit_code) {
   const std::string pipeline_name = ResolveFreePipelineName(goal);
-  auto pipe_or = GetOrCreatePipeline(pipeline_name, ctx.robot_model);
-  if (!pipe_or.ok()) {
+  const absl::StatusOr<std::shared_ptr<LoadedPipeline>> pipe =
+      GetOrCreatePipeline(pipeline_name, ctx.robot_model);
+  if (!pipe.ok()) {
     out_moveit_code = MoveItErrorCodes::FAILURE;
-    return pipe_or.status();
+    return pipe.status();
   }
   ConfigureFreePipelineRequest(goal, pipeline_name, ctx.req);
   // Only OMPL accepts joint path_constraints; Pilz rejects non-empty
@@ -1191,24 +1203,25 @@ MotionPlanningPipeline::ExecuteFreeMotionPlan(
                                       config_.canonical_joint_names,
                                       ctx.world_joint_limits, ctx.req);
   }
-  auto traj_or = PlanWithPipeline(*pipe_or, ctx.scene, ctx.req,
-                                  cancel_requested, out_moveit_code);
-  if (traj_or.ok() && pipeline_name == "pilz_industrial_motion_planner") {
+  absl::StatusOr<robot_trajectory::RobotTrajectoryPtr> traj = PlanWithPipeline(
+      *pipe, ctx.scene, ctx.req, cancel_requested, out_moveit_code);
+  if (traj.ok() && pipeline_name == "pilz_industrial_motion_planner") {
     const absl::Status pilz_status = ValidatePilzTrajectory(
-        ctx, *(*traj_or), cancel_requested, out_moveit_code);
+        ctx, *(*traj), cancel_requested, out_moveit_code);
     if (!pilz_status.ok()) {
-      traj_or = pilz_status;
+      traj = pilz_status;
     }
   }
-  if (traj_or.ok() || cancel_requested.load() ||
+  if (traj.ok() || cancel_requested.load() ||
       goal.motion_type != PlanMotionGoal::MOTION_TYPE_JOINT ||
       !goal.planning_pipeline.empty()) {
-    return traj_or;
+    return traj;
   }
   // Fallback from Pilz PTP to motion_ompl when PTP collides or fails.
-  auto ompl_or = GetOrCreatePipeline("motion_ompl", ctx.robot_model);
-  if (!ompl_or.ok()) {
-    return traj_or;
+  const absl::StatusOr<std::shared_ptr<LoadedPipeline>> ompl =
+      GetOrCreatePipeline("motion_ompl", ctx.robot_model);
+  if (!ompl.ok()) {
+    return traj;
   }
   ctx.req.pipeline_id = "motion_ompl";
   ctx.req.planner_id.clear();
@@ -1217,7 +1230,7 @@ MotionPlanningPipeline::ExecuteFreeMotionPlan(
   PopulateWorldJointPathConstraints(ctx.robot_model,
                                     config_.canonical_joint_names,
                                     ctx.world_joint_limits, ctx.req);
-  return PlanWithPipeline(*ompl_or, ctx.scene, ctx.req, cancel_requested,
+  return PlanWithPipeline(*ompl, ctx.scene, ctx.req, cancel_requested,
                           out_moveit_code);
 }
 
@@ -1254,31 +1267,29 @@ void MotionPlanningPipeline::PlanMotion(
   };
 
   int32_t moveit_code = MoveItErrorCodes::FAILURE;
-  auto ctx_or =
+  absl::StatusOr<PreparedPlanContext> ctx =
       PreparePlanContext(goal, cancel_requested, feedback_cb, moveit_code);
-  if (!ctx_or.ok()) {
-    finish_error(moveit_code, std::string(ctx_or.status().message()));
+  if (!ctx.ok()) {
+    finish_error(moveit_code, std::string(ctx.status().message()));
     return;
   }
 
   if (feedback_cb) {
     feedback_cb("planning");
   }
-  absl::StatusOr<robot_trajectory::RobotTrajectoryPtr> traj_or;
+  absl::StatusOr<robot_trajectory::RobotTrajectoryPtr> traj;
   if (goal.motion_type == PlanMotionGoal::MOTION_TYPE_LINEAR) {
-    if (!ctx_or->has_cartesian_target) {
+    if (!ctx->has_cartesian_target) {
       finish_error(MoveItErrorCodes::INVALID_GOAL_CONSTRAINTS,
                    "MOTION_TYPE_LINEAR requires a Cartesian target.");
       return;
     }
-    traj_or =
-        ExecuteLinearMotionPlan(goal, *ctx_or, cancel_requested, moveit_code);
+    traj = ExecuteLinearMotionPlan(goal, *ctx, cancel_requested, moveit_code);
   } else {
-    traj_or =
-        ExecuteFreeMotionPlan(goal, *ctx_or, cancel_requested, moveit_code);
+    traj = ExecuteFreeMotionPlan(goal, *ctx, cancel_requested, moveit_code);
   }
-  if (!traj_or.ok()) {
-    finish_error(moveit_code, std::string(traj_or.status().message()));
+  if (!traj.ok()) {
+    finish_error(moveit_code, std::string(traj.status().message()));
     return;
   }
 
@@ -1286,14 +1297,14 @@ void MotionPlanningPipeline::PlanMotion(
     feedback_cb("extracting_waypoints");
   }
   const absl::Status extract_status = ExtractCanonicalGeometricWaypoints(
-      *(*traj_or), config_.canonical_joint_names, result.trajectory);
+      *(*traj), config_.canonical_joint_names, result.trajectory);
   if (!extract_status.ok()) {
     finish_error(MoveItErrorCodes::FAILURE,
                  std::string(extract_status.message()));
     return;
   }
-  const absl::Status limit_status = ValidateTrajectoryJointLimits(
-      result.trajectory, ctx_or->world_joint_limits);
+  const absl::Status limit_status =
+      ValidateTrajectoryJointLimits(result.trajectory, ctx->world_joint_limits);
   if (!limit_status.ok()) {
     result.trajectory = JointTrajectory();
     finish_error(MoveItErrorCodes::GOAL_STATE_INVALID,
@@ -1301,7 +1312,7 @@ void MotionPlanningPipeline::PlanMotion(
     return;
   }
 
-  PublishDisplayTrajectory(goal, *ctx_or, *(*traj_or));
+  PublishDisplayTrajectory(goal, *ctx, *(*traj));
   result.error_code.val = MoveItErrorCodes::SUCCESS;
   result.error_message.clear();
   result.planning_time_sec =
