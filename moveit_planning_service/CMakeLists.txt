@@ -67,6 +67,8 @@ intrinsic_sdk_generate_service_manifest(
 # Executables
 add_executable(moveit_planning_node
   src/moveit_planning_node.cpp
+  src/motion_planning_pipeline.cpp
+  src/object_world_scene.cpp
   src/grasp_planning_pipeline.cpp
   src/publish_static_transforms.cpp
   src/moveit_scene_synchronizer.cpp
@@ -97,12 +99,15 @@ target_link_libraries(moveit_planning_node
   ${geometry_msgs_TARGETS}
   ${sensor_msgs_TARGETS}
   ${shape_msgs_TARGETS}
+  ${trajectory_msgs_TARGETS}
   ${tf2_msgs_TARGETS}
   ${moveit_msgs_TARGETS}
   ${moveit_core_TARGETS}
+  ${moveit_ros_planning_TARGETS}
   ${moveit_ros_planning_interface_TARGETS}
   ${moveit_task_constructor_core_TARGETS}
   ${moveit_planning_interfaces_TARGETS}
+  pluginlib::pluginlib
   tf2_ros::tf2_ros
   PkgConfig::LTTNG_UST
 )
@@ -308,9 +313,17 @@ if(BUILD_TESTING)
       ROS_DOMAIN_ID=18
     TIMEOUT 120
   )
+  add_launch_test(
+    test/test_motion_planning_integration.test.py
+    ENV
+      RMW_IMPLEMENTATION=rmw_zenoh_cpp
+      ROS_DOMAIN_ID=19
+    TIMEOUT 120
+  )
   set_tests_properties(
     test_test_grasp_planning_integration.test.py
     test_test_grasp_planning_integration_lab_bb_01.test.py
+    test_test_motion_planning_integration.test.py
     PROPERTIES RESOURCE_LOCK moveit_launch_integration
   )
 endif(BUILD_TESTING)
