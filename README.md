@@ -269,6 +269,42 @@ sudo ln -s /usr/lib/x86_64-linux-gnu/libxml2.so.16 /usr/lib/x86_64-linux-gnu/lib
 3. **Planning Endpoints**: `moveit_planning_node` exposes the `motion_planning/plan_motion` and `grasp_planning/plan_grasps` ROS 2 actions, leveraging MoveIt and MoveIt Task Constructor (`MTC`).
 4. **Skill Execution**: Sideloaded C++ skills (`moveit_plan_motion_skill` and `moveit_plan_grasp_skill`) communicate with the planning service over Zenoh/ROS 2 and return structured protobuf results. `moveit_plan_motion_skill` is stateless, resolves `tool_frame_offset` from `ObjectWorld`, and outputs a pure geometric trajectory `intrinsic_proto.motion_planning.v1.Path` for downstream time parameterization and execution by the ICON controller.
 
+### Motion Planning and Trajectory Execution Flow
+
+```mermaid
+flowchart LR
+    subgraph OMTS["intrinsic-omts: OMTS App and Motion Backend"]
+        direction TB
+        ROB["MoveItTwoStageMotionBackend"]
+        S1["Stage 1: ai.intrinsic.moveit_plan_motion_skill"]
+        S2["Stage 2: ai.intrinsic.execute_geometric_trajectory"]
+        ROB -->|"Per move: bt.Retry > bt.Sequence"| S1
+        S1 -->|"planned geometric trajectory"| S2
+    end
+
+    subgraph MOVEIT["intrinsic-moveit: Planning Skill and Service"]
+        SKILL["MoveItPlanMotionSkill::PlanImpl()"]
+        NODE["moveit_planning_node"]
+        PIPE["MotionPlanningPipeline"]
+        SKILL -->|"PlanMotion.action goal"| NODE
+        NODE --- PIPE
+        PIPE -->|"JointTrajectory\n(planned geometric trajectory)"| SKILL
+    end
+
+    subgraph EXEC["intrinsic-omts: Trajectory Parameterizer and Intrinsic Core"]
+        PARAM["ParameterizeGeometricPath()\n(B-spline + TOPP-RA + CheckCollisions)"]
+        ICON["ICON Control\n(ExecuteJointTrajectory)"]
+        WORLD["ObjectWorld\n(gRPC / world_id)"]
+        S2 --> PARAM
+        PARAM -->|"JointTrajectoryPVA"| ICON
+        ICON -->|"Sync sensed joints on exit"| WORLD
+        PIPE -->|"Snapshot scene objects\nand joint limits"| WORLD
+        SKILL -->|"Read target frames\nand start joints"| WORLD
+    end
+
+    S1 --- SKILL
+```
+
 ---
 
 ## Next Steps
